@@ -61,6 +61,7 @@ pub mod trace;
 pub mod transport;
 pub mod ui;
 pub mod undo;
+pub mod watch_progress;
 pub mod watch_workspace;
 
 /// Which pane plain navigation (j/k/arrows/enter) currently targets.
