@@ -1655,6 +1655,7 @@ fn main() -> anyhow::Result<()> {
     let mut connectivity_rx: Option<mpsc::Receiver<wim::catalog::ConnectivityReport>> = None;
     let mut mpv_exit_reported = false;
     let mut last_autosave = Instant::now();
+    let mut watch_progress = wim::watch_progress::WatchProgress::load();
     let mut last_reconcile = Instant::now();
     let mut paused_since: Option<Instant> = None;
     let mut seen_reply_timeouts = mpv::reply_timeouts();
@@ -3304,6 +3305,16 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
             }
+        }
+
+        // Watch episodes resume where they were left: follow what is
+        // playing, seek once the episode has loaded, record as it plays.
+        watch_progress.sync(match &now_playing {
+            Some(SearchItem::WatchSource { identity, .. }) => Some(identity),
+            _ => None,
+        });
+        if let Some(target) = watch_progress.tick(playback.elapsed_secs, playback.duration_secs) {
+            let _ = player.seek(target, false);
         }
 
         // the terminal's answer to the graphics probe, taken once. a
