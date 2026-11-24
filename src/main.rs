@@ -1305,9 +1305,10 @@ fn main() -> anyhow::Result<()> {
         }
     }
     if second_instance {
+        config::set_read_only(true);
         notifications.push(
             Severity::Alert,
-            "another wim is running; play history, favorites and command history are merged, but the saved queue, resume position and settings are whichever wim saves last",
+            "another wim is running; play history, favorites and command history are merged, but settings changes here are not saved and the saved queue and resume position are whichever wim saves last",
         );
     }
     if let Some(kind) = media_proxy_error {

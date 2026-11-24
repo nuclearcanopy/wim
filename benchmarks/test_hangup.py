@@ -34,16 +34,24 @@ def cpu_seconds(pid):
 
 
 class Session:
-    def __init__(self, test, binary, args=(), seed_state=False):
-        self.tmp = tempfile.TemporaryDirectory(prefix="wim-hangup-test-", dir="/tmp/opencode")
+    def __init__(self, test, binary, args=(), seed_state=False, share=None, config=None, files=None):
+        # `share`: another Session whose HOME/XDG dirs this one reuses, i.e.
+        # a second wim on the same machine
+        self.tmp = share.tmp if share else tempfile.TemporaryDirectory(
+            prefix="wim-hangup-test-", dir="/tmp/opencode")
         root = self.root = Path(self.tmp.name)
-        for name in ("bin", "config/wim", "cache", "state/wim", "data", "music", "tmp"):
-            (root / name).mkdir(parents=True)
-        fake = root / "bin/mpv"
-        fake.write_text(FAKE_MPV)
-        fake.chmod(0o755)
-        (root / "config/wim/config.toml").write_text(
-            "library_paths = [" + json.dumps(str(root / "music")) + "]\n")
+        self.shared = share is not None
+        if not share:
+            for name in ("bin", "config/wim", "cache", "state/wim", "data", "music", "tmp"):
+                (root / name).mkdir(parents=True)
+            fake = root / "bin/mpv"
+            fake.write_text(FAKE_MPV)
+            fake.chmod(0o755)
+            (root / "config/wim/config.toml").write_text(
+                config or "library_paths = [" + json.dumps(str(root / "music")) + "]\n")
+        for name, text in (files or {}).items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text)
         self.state = root / "state/wim/state.toml"
         if seed_state:
             track = root / "music/first.flac"
@@ -92,7 +100,8 @@ class Session:
             if fd >= 0 and (fd != self.master or self.master_open):
                 os.close(fd)
         self.err.close()
-        self.tmp.cleanup()
+        if not self.shared:
+            self.tmp.cleanup()
 
 
 class HangupTests(unittest.TestCase):
@@ -147,6 +156,36 @@ class HangupTests(unittest.TestCase):
                                 "state not saved on quit")
         finally:
             s.close()
+
+    def test_a_second_wim_leaves_config_and_cache_untouched(self):
+        binary = dict(self.binaries())["wim"]
+        text = ('library_paths = ["/nonexistent-music"]\n'
+                '[[navidrome_servers]]\nurl = "http://127.0.0.1:9"\n'
+                'username = "me"\npassword = "pw"\n')
+        holder = Session(self, binary, config=text,
+            files={"cache/wim/index.ndjson": '{"format":1}\n'})
+        second = None
+        try:
+            config = holder.root / "config/wim/config.toml"
+            index = holder.root / "cache/wim/index.ndjson"
+            holder.pump(3)
+            self.assertIsNone(holder.process.poll(), bytes(holder.data[-300:]))
+            # wim rewrites a config without eq_gains at startup (the live curve
+            # differs from the missing key). Put back such a hand-edited file:
+            # a second wim that saved would normalise it
+            config.write_text("# hand-edited\n" + text)
+            before = (config.read_bytes(), index.read_bytes())
+            second = Session(self, binary, share=holder)
+            second.pump(3)
+            self.assertIsNone(second.process.poll(), bytes(second.data[-300:]))
+            self.assertIn(b"another wim is running", bytes(second.data))
+            os.write(second.master, b"q")
+            second.process.wait(timeout=5)
+            self.assertEqual((config.read_bytes(), index.read_bytes()), before)
+        finally:
+            if second:
+                second.close()
+            holder.close()
 
 
 if __name__ == "__main__":

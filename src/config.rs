@@ -928,43 +928,101 @@ fn collect_unknown(table: &toml::Table, prefix: &str, known: &[&str], out: &mut 
     }
 }
 
+/// Set by a wim that lost the instance lock: it keeps its settings in
+/// memory only and never writes config.toml, so it cannot clobber the
+/// holder's copy.
+static READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_read_only(read_only: bool) {
+    READ_ONLY.store(read_only, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn save(cfg: &Config) -> Result<()> {
-    let path = config_path()?;
+    save_at(
+        &config_path()?,
+        cfg,
+        READ_ONLY.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn save_at(path: &Path, cfg: &Config, read_only: bool) -> Result<()> {
+    if read_only {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let toml = toml::to_string_pretty(cfg)?;
+    let mut toml = toml::to_string_pretty(cfg)?;
     // the config is whole-file, last writer wins (a merge cannot know which
     // of two edits to one setting is meant). What can be done is to not
     // destroy the other writer's copy without a trace.
-    if let Ok(on_disk) = fs::read(&path) {
+    if let Ok(on_disk) = fs::read(path) {
         if config_changed_elsewhere(&on_disk) {
             let mut backup = path.as_os_str().to_owned();
             backup.push(".other.bak");
             // 0600: it holds the same plaintext credentials the config does
             let _ = crate::fsutil::atomic_write(&PathBuf::from(backup), &on_disk);
+            // keep what the other writer changed in keys this process never
+            // touched (a server added, a library path), instead of replacing
+            // them with this process's stale copy
+            if let Some(seen) = seen_bytes() {
+                if let Some(merged) = merge_with_disk(&toml, &on_disk, &seen) {
+                    toml = merged;
+                }
+            }
         }
     }
-    crate::fsutil::atomic_write(&path, toml.as_bytes())?;
+    crate::fsutil::atomic_write(path, toml.as_bytes())?;
     remember_seen(toml.as_bytes());
-    restrict_to_owner(&path)?;
+    restrict_to_owner(path)?;
     Ok(())
 }
 
-/// Hash of the config bytes this process last read or wrote.
-static CONFIG_SEEN: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+/// The config bytes this process last read or wrote.
+static CONFIG_SEEN: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
 
-fn hash_bytes(bytes: &[u8]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    hasher.finish()
+fn seen_bytes() -> Option<Vec<u8>> {
+    CONFIG_SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Three-way merge by top-level key. `mine` is what this process is about
+/// to write, `seen` what it last read or wrote, `disk` what is there now.
+/// A key this process left as it was takes the on-disk value; a key it
+/// changed keeps this process's. All three are compared as normalised
+/// `Config`s so defaults missing from a hand-written file are not mistaken
+/// for edits. `None` when any side does not parse (then `mine` stands).
+fn merge_with_disk(mine: &str, disk: &[u8], seen: &[u8]) -> Option<String> {
+    let norm = |raw: &str| -> Option<toml::Table> {
+        toml::Table::try_from(toml::from_str::<Config>(raw).ok()?).ok()
+    };
+    let mut mine_t = norm(mine)?;
+    let disk_t = norm(std::str::from_utf8(disk).ok()?)?;
+    let seen_t = norm(std::str::from_utf8(seen).ok()?)?;
+    let keys: std::collections::BTreeSet<String> = mine_t
+        .keys()
+        .chain(disk_t.keys())
+        .chain(seen_t.keys())
+        .cloned()
+        .collect();
+    for key in keys {
+        if mine_t.get(&key) == seen_t.get(&key) {
+            match disk_t.get(&key) {
+                Some(v) => mine_t.insert(key, v.clone()),
+                None => mine_t.remove(&key),
+            };
+        }
+    }
+    let merged: Config = mine_t.try_into().ok()?;
+    toml::to_string_pretty(&merged).ok()
 }
 
 fn remember_seen(bytes: &[u8]) {
     *CONFIG_SEEN
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hash_bytes(bytes));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bytes.to_vec());
 }
 
 /// Whether the file on disk is not what this process last read or wrote,
@@ -973,7 +1031,8 @@ fn config_changed_elsewhere(on_disk: &[u8]) -> bool {
     CONFIG_SEEN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some_and(|seen| seen != hash_bytes(on_disk))
+        .as_deref()
+        .is_some_and(|seen| seen != on_disk)
 }
 
 /// 0600 on the config file: it holds navidrome passwords and a
@@ -1533,5 +1592,52 @@ mod changed_elsewhere_tests {
         remember_seen(b"a = 1\n");
         assert!(!config_changed_elsewhere(b"a = 1\n"));
         assert!(config_changed_elsewhere(b"a = 2\n"));
+    }
+}
+
+#[cfg(test)]
+mod shared_config_tests {
+    use super::*;
+
+    const SERVER: &str =
+        "[[navidrome_servers]]\nurl = \"https://music.example\"\nusername = \"me\"\n";
+
+    #[test]
+    fn a_stale_copy_keeps_servers_and_library_the_other_writer_added() {
+        // this process started from an empty file and only changed the sidebar
+        let seen = "";
+        let mine = toml::to_string_pretty(&Config {
+            sidebar_width: 41,
+            ..Config::default()
+        })
+        .unwrap();
+        let disk = format!("library_paths = [\"/music\"]\n{SERVER}");
+        let merged = merge_with_disk(&mine, disk.as_bytes(), seen.as_bytes()).unwrap();
+        let cfg: Config = toml::from_str(&merged).unwrap();
+        assert_eq!(cfg.library_paths, ["/music"]);
+        assert_eq!(cfg.navidrome_servers.len(), 1);
+        assert_eq!(cfg.sidebar_width, 41, "this process's own edit survives");
+    }
+
+    #[test]
+    fn a_key_this_process_changed_wins_over_the_disk() {
+        let seen = "library_paths = [\"/a\"]\n";
+        let mine = "library_paths = [\"/b\"]\n";
+        let disk = "library_paths = [\"/c\"]\n";
+        let merged = merge_with_disk(mine, disk.as_bytes(), seen.as_bytes()).unwrap();
+        let cfg: Config = toml::from_str(&merged).unwrap();
+        assert_eq!(cfg.library_paths, ["/b"]);
+    }
+
+    #[test]
+    fn a_read_only_save_leaves_the_file_byte_identical() {
+        let dir = std::env::temp_dir().join(format!("wim-ro-cfg-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let original = format!("library_paths = [\"/music\"]\n{SERVER}");
+        fs::write(&path, &original).unwrap();
+        save_at(&path, &Config::default(), true).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        fs::remove_dir_all(&dir).ok();
     }
 }
