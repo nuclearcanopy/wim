@@ -268,3 +268,19 @@ resolution a pure function of a recorded map and therefore testable
 without a terminal, same reason `App::handle_key` is. the mouse's
 precedence is the keyboard's own tier order read from one list rather
 than a second cascade. see `docs/input-precedence.md`.
+
+## terminal hangup: poll before read
+
+crossterm 0.29's unix event source re-reads 0-byte results forever once
+the tty is gone, inside `event::poll`/`event::read`, so the main thread
+spins at 100% CPU and never returns to look at the SIGTERM/SIGHUP flag
+(crossterm issue #793; the fix, PR #1067, is unmerged). wim therefore
+never enters crossterm blind: both main loops call
+`term::wait_for_input(timeout)`, a `poll(2)` on the same fd crossterm
+reads (stdin if a tty, else `/dev/tty`). `Readable` goes on to
+`event::poll(0)`/`event::read`; `Timeout` is an ordinary idle pass;
+`HungUp` (POLLHUP/POLLERR/POLLNVAL) breaks the loop so the normal quit
+path runs (state save, mpv reap, terminal restore). EINTR is retried.
+There is no watchdog thread and no `process::exit`. Residual window: a
+hang-up landing between `Readable` and crossterm's read can still spin.
+Regression test: `benchmarks/test_hangup.py`.

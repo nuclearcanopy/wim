@@ -354,10 +354,16 @@ fn prompt() -> anyhow::Result<()> {
         } else {
             anim::IDLE_POLL
         };
-        if !event::poll(timeout)? {
+        match wim::term::wait_for_input(timeout) {
+            wim::term::InputWait::Timeout => continue,
+            wim::term::InputWait::HungUp => break,
+            wim::term::InputWait::Readable => {}
+        }
+        if !matches!(event::poll(Duration::ZERO), Ok(true)) {
             continue;
         }
-        match event::read()? {
+        let Ok(ev) = event::read() else { break };
+        match ev {
             Event::Paste(text) => {
                 if let Some(manager) = &mut nav {
                     nav_ui::paste(manager, &text);

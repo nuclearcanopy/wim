@@ -4098,10 +4098,36 @@ fn main() -> anyhow::Result<()> {
             // readers would split the terminal's reply between them
             std::thread::sleep(timeout.min(Duration::from_millis(5)));
             None
-        } else if event::poll(timeout)? {
-            Some(event::read()?)
         } else {
-            None
+            // never enter crossterm without data: once the terminal is
+            // gone it spins forever instead of returning (crossterm #793)
+            match wim::term::wait_for_input(timeout) {
+                wim::term::InputWait::Timeout => None,
+                wim::term::InputWait::HungUp => {
+                    if player_initialized {
+                        save_playback_state(&player, &play_queue);
+                    }
+                    break;
+                }
+                wim::term::InputWait::Readable => match event::poll(Duration::ZERO) {
+                    Ok(true) => match event::read() {
+                        Ok(ev) => Some(ev),
+                        Err(_) => {
+                            if player_initialized {
+                                save_playback_state(&player, &play_queue);
+                            }
+                            break;
+                        }
+                    },
+                    Ok(false) => None,
+                    Err(_) => {
+                        if player_initialized {
+                            save_playback_state(&player, &play_queue);
+                        }
+                        break;
+                    }
+                },
+            }
         };
         if let Some(ev) = ev {
             // a terminal that reports key releases must not double-fire

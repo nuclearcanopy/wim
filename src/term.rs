@@ -35,6 +35,80 @@ pub fn termination_requested() -> bool {
     TERMINATE.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Result of [`wait_for_input`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputWait {
+    Readable,
+    Timeout,
+    /// The terminal is gone (POLLHUP/POLLERR/POLLNVAL).
+    HungUp,
+}
+
+/// The fd crossterm reads events from: stdin when it is a tty, else
+/// /dev/tty (kept open for the process lifetime).
+#[cfg(unix)]
+fn input_fd() -> libc::c_int {
+    use std::os::fd::AsRawFd;
+    static TTY: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+    // SAFETY: isatty on fd 0 has no preconditions.
+    if unsafe { libc::isatty(0) } == 1 {
+        return 0;
+    }
+    TTY.get_or_init(|| std::fs::File::open("/dev/tty").ok())
+        .as_ref()
+        .map_or(-1, |f| f.as_raw_fd())
+}
+
+/// Waits up to `timeout` for the terminal to become readable, and says
+/// so when it has hung up. crossterm 0.29 spins forever at 100% CPU
+/// inside `event::poll`/`read` once the terminal is gone (crossterm
+/// #793), so callers must only enter crossterm after `Readable`.
+#[cfg(unix)]
+pub fn wait_for_input(timeout: std::time::Duration) -> InputWait {
+    wait_on_fd(input_fd(), timeout)
+}
+
+#[cfg(unix)]
+fn wait_on_fd(fd: libc::c_int, timeout: std::time::Duration) -> InputWait {
+    if fd < 0 {
+        return InputWait::HungUp;
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        // round up so a sub-millisecond wait does not busy-loop
+        let ms = left.as_micros().div_ceil(1000).min(i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd, count 1.
+        let n = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if n < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                if termination_requested() {
+                    return InputWait::Timeout;
+                }
+                continue;
+            }
+            return InputWait::HungUp;
+        }
+        if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            return InputWait::HungUp;
+        }
+        if pfd.revents & libc::POLLIN != 0 {
+            return InputWait::Readable;
+        }
+        return InputWait::Timeout;
+    }
+}
+
+#[cfg(not(unix))]
+pub fn wait_for_input(_: std::time::Duration) -> InputWait {
+    InputWait::Readable
+}
+
 /// Enables raw mode + alternate screen + bracketed paste (+ mouse
 /// capture, when asked for) on construction and restores all of them on
 /// drop, including on panic via a hook installed here, so a crash never
@@ -138,5 +212,56 @@ mod terminate_signal_tests {
         // SAFETY: raising a signal whose handler we just installed.
         unsafe { libc::raise(libc::SIGTERM) };
         assert!(termination_requested());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod hangup_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn pty() -> (libc::c_int, libc::c_int) {
+        // SAFETY: standard pty setup; every fd is checked.
+        unsafe {
+            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(master >= 0);
+            assert_eq!(libc::grantpt(master), 0);
+            assert_eq!(libc::unlockpt(master), 0);
+            let mut buf = [0 as libc::c_char; 128];
+            assert_eq!(libc::ptsname_r(master, buf.as_mut_ptr(), buf.len()), 0);
+            let slave = libc::open(buf.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+            assert!(slave >= 0);
+            (master, slave)
+        }
+    }
+
+    #[test]
+    fn pty_reports_timeout_readable_then_hangup() {
+        let (master, slave) = pty();
+        let t = Duration::from_millis(50);
+        assert_eq!(wait_on_fd(slave, t), InputWait::Timeout);
+        // SAFETY: writing one byte from a valid buffer to the master.
+        // Canonical mode needs a newline before the slave sees a line.
+        assert_eq!(unsafe { libc::write(master, b"x\n".as_ptr().cast(), 2) }, 2);
+        assert_eq!(wait_on_fd(slave, t), InputWait::Readable);
+        // SAFETY: closing fds this test owns.
+        unsafe { libc::close(master) };
+        assert_eq!(wait_on_fd(slave, t), InputWait::HungUp);
+        unsafe { libc::close(slave) };
+    }
+
+    #[test]
+    fn a_closed_fd_is_a_hangup() {
+        let (master, slave) = pty();
+        // SAFETY: closing fds this test owns.
+        unsafe {
+            libc::close(slave);
+            libc::close(master);
+        }
+        assert_eq!(
+            wait_on_fd(slave, Duration::from_millis(10)),
+            InputWait::HungUp
+        );
+        assert_eq!(wait_on_fd(-1, Duration::from_millis(10)), InputWait::HungUp);
     }
 }
