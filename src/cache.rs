@@ -77,6 +77,16 @@ pub struct CacheEntry {
     /// after changing the lossy transcode profile. Never a stream URL.
     #[serde(default)]
     pub download_source: Option<DownloadSource>,
+    /// Pinned against cache eviction: the budget planner and the stale
+    /// sweep both leave this entry's file alone (see
+    /// `plan_budget_evictions_with_extra`/`sweep_stale`), so a followed
+    /// artist's discography stays whole while ordinary downloads are
+    /// recycled. Can be set before the file exists (an id nothing has
+    /// downloaded yet is just an entry with no `cached_path`), and
+    /// survives `remember_download`/`mark_cached` because both only
+    /// touch their own fields.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +95,12 @@ pub struct DownloadSource {
     pub username: String,
     pub title: String,
     pub artist: String,
+    /// The track's album name, so a downloaded song can be rebuilt as
+    /// an ordinary `SearchItem::Song` offline (the corpus merge in
+    /// `search.rs`) with the same metadata the server would have given
+    /// it. Missing in manifests written before this field existed.
+    #[serde(default)]
+    pub album: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -184,6 +200,15 @@ fn merge_entry(base: &CacheEntry, ours: &CacheEntry, theirs: &CacheEntry) -> Cac
         cached_path: cache_side.cached_path.clone(),
         cached_at_secs: cache_side.cached_at_secs,
         download_source: cache_side.download_source.clone(),
+        // decided apart from the cache fields: pinning is a bookkeeping
+        // flag with no file behind it, so a pin/unpin this side made
+        // must not be dropped just because the other side happened to
+        // download the file (and the reverse).
+        pinned: if ours.pinned != base.pinned {
+            ours.pinned
+        } else {
+            theirs.pinned
+        },
     }
 }
 
@@ -393,6 +418,14 @@ struct PlayRow<'a> {
     cached_at_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     download_source: Option<DownloadSource>,
+    #[serde(default, skip_serializing_if = "skip_false")]
+    pinned: bool,
+}
+
+/// `false` is the overwhelming majority of rows; writing it anyway was
+/// one word per line over the whole index.
+fn skip_false(value: &bool) -> bool {
+    !*value
 }
 
 #[cfg(test)]
@@ -424,6 +457,7 @@ fn index_body_of(entries: &HashMap<String, CacheEntry>) -> String {
             cached_path: entry.cached_path.as_deref().map(Cow::Borrowed),
             cached_at_secs: entry.cached_at_secs,
             download_source: entry.download_source.clone(),
+            pinned: entry.pinned,
         };
         if let Ok(line) = serde_json::to_string(&row) {
             body.push_str(&line);
@@ -446,6 +480,7 @@ fn play_entry(line: &str) -> Option<(String, CacheEntry)> {
             cached_path: row.cached_path.map(Cow::into_owned),
             cached_at_secs: row.cached_at_secs,
             download_source: row.download_source,
+            pinned: row.pinned,
         },
     ))
 }
@@ -1405,7 +1440,11 @@ impl CacheIndex {
             if let Some(path) = entry.cached_path.as_deref() {
                 if let Ok(meta) = fs::metadata(path) {
                     total = total.saturating_add(meta.len());
-                    if id != protected {
+                    // pinned downloads are counted against the budget but
+                    // never spent on eviction: a followed artist's
+                    // discography is only worth having whole, and freeing
+                    // space by deleting it defeats the pin entirely.
+                    if id != protected && !entry.pinned {
                         candidates.push((
                             entry.cached_at_secs.unwrap_or(0),
                             id.clone(),
@@ -1481,6 +1520,53 @@ impl CacheIndex {
             .download_source = Some(source);
     }
 
+    /// Pins (or unpins) `id` against cache eviction. The entry is
+    /// created if there isn't one yet, because a followed artist's
+    /// tracks are pinned *before* the download starts and the flag has
+    /// to survive `remember_download`/`mark_cached` (both only touch
+    /// their own fields of the entry) to mean anything. Unpinning an
+    /// id nothing knows about is a no-op rather than a fresh empty
+    /// entry. `save` persists the flag like every other field.
+    pub fn set_pinned(&mut self, id: &str, pinned: bool) {
+        if pinned {
+            self.entries.entry(id.to_string()).or_default().pinned = true;
+        } else if let Some(entry) = self.entries.get_mut(id) {
+            entry.pinned = false;
+        }
+    }
+
+    /// Whether `id` is pinned against cache eviction right now.
+    pub fn is_pinned(&self, id: &str) -> bool {
+        self.entries.get(id).is_some_and(|entry| entry.pinned)
+    }
+
+    /// Every pinned id, for the download marker the row painters show.
+    pub fn pinned_ids(&self) -> impl Iterator<Item = &str> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| entry.pinned)
+            .map(|(id, _)| id.as_str())
+    }
+
+    /// Manifest entries whose file is actually on disk: the ones a
+    /// startup can rebuild into ordinary corpus songs without the
+    /// network (see `search::merge_downloaded_songs`). An entry with a
+    /// `download_source` but no `cached_path` is mid-download or
+    /// evicted, and one whose file vanished behind our back is the
+    /// same dead row, so neither is listed.
+    pub fn downloaded_tracks(&self) -> impl Iterator<Item = (&str, &DownloadSource)> {
+        self.entries.iter().filter_map(|(id, entry)| {
+            if !entry
+                .cached_path
+                .as_deref()
+                .is_some_and(|p| std::path::Path::new(p).is_file())
+            {
+                return None;
+            }
+            Some((id.as_str(), entry.download_source.as_ref()?))
+        })
+    }
+
     /// The plaintext redownload manifest: stable IDs, server identity, and
     /// human-readable labels. Entries survive stale-cache eviction.
     pub fn download_manifest(&self) -> impl Iterator<Item = (&str, &DownloadSource)> {
@@ -1498,7 +1584,9 @@ impl CacheIndex {
     /// clear, so a later re-download still remembers the track's play
     /// history rather than starting the threshold over from zero.
     /// Best-effort per file: one failed delete doesn't stop the rest
-    /// of the sweep. Returns how many files were evicted.
+    /// of the sweep. Returns how many files were evicted. Pinned
+    /// downloads are never stale for this purpose: their file is the
+    /// point of the pin, however long it goes unplayed.
     pub fn sweep_stale(&mut self, max_age_secs: u64) -> usize {
         let now = now_secs();
         let mut evicted = 0;
@@ -1506,10 +1594,11 @@ impl CacheIndex {
             let Some(path) = &entry.cached_path else {
                 continue;
             };
-            let stale = entry
-                .last_played_secs
-                .map(|t| now.saturating_sub(t) > max_age_secs)
-                .unwrap_or(true);
+            let stale = !entry.pinned
+                && entry
+                    .last_played_secs
+                    .map(|t| now.saturating_sub(t) > max_age_secs)
+                    .unwrap_or(true);
             if stale {
                 match fs::metadata(path) {
                     Ok(meta) if fs::remove_file(path).is_ok() => {
@@ -1886,6 +1975,7 @@ mod tests {
                 username: "listener".into(),
                 title: "A song".into(),
                 artist: "An artist".into(),
+                album: "An album".into(),
             },
         );
         let body = index_body(&index);
@@ -1954,6 +2044,7 @@ mod tests {
                 username: "listener".into(),
                 title: "A song".into(),
                 artist: "An artist".into(),
+                album: "An album".into(),
             },
         );
         idx.entries.get_mut("song").unwrap().last_played_secs = Some(0);
@@ -2002,6 +2093,149 @@ mod tests {
         assert_eq!(evicted, vec![old.clone()]);
         assert!(old.exists(), "planner must not unlink files itself");
         assert!(current.exists());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// The point of the pin: a followed artist's track keeps its file
+    /// when the budget needs *some*body's bytes back, and the eviction
+    /// lands on an ordinary download instead.
+    #[test]
+    fn pinned_survives_budget_eviction_that_must_remove_something_else() {
+        let dir = scratch_dir("budget-pinned");
+        let pinned = dir.join("pinned.zst");
+        let old = dir.join("old.zst");
+        let new = dir.join("new.zst");
+        fs::write(&pinned, [1u8; 12]).unwrap();
+        fs::write(&old, [2u8; 12]).unwrap();
+        fs::write(&new, [3u8; 8]).unwrap();
+        let mut idx = CacheIndex::default();
+        idx.mark_cached("pinned", pinned.clone());
+        idx.set_pinned("pinned", true);
+        idx.mark_cached("old", old.clone());
+        idx.mark_cached("new", new.clone());
+        idx.entries.get_mut("pinned").unwrap().cached_at_secs = Some(1);
+        idx.entries.get_mut("old").unwrap().cached_at_secs = Some(2);
+        idx.entries.get_mut("new").unwrap().cached_at_secs = Some(3);
+        // 32 bytes of files, 20 of budget: the pinned one is the oldest
+        // and would be first in line were it not pinned.
+        let evicted = idx.plan_budget_evictions_with_extra(20, "new", 0);
+        assert_eq!(evicted.as_slice(), std::slice::from_ref(&old));
+        assert_eq!(idx.cached_path("pinned"), Some(pinned.clone()));
+        assert!(idx.cached_path("old").is_none());
+        assert!(pinned.is_file() && old.is_file());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// A stale sweep never deletes a pinned file, however long it goes
+    /// unplayed; the unpinned track beside it is evicted as usual.
+    #[test]
+    fn pinned_survives_the_stale_sweep() {
+        let dir = scratch_dir("sweep-pinned");
+        let pinned = dir.join("pinned.zst");
+        let stale = dir.join("stale.zst");
+        fs::write(&pinned, b"kept").unwrap();
+        fs::write(&stale, b"gone").unwrap();
+        let mut idx = CacheIndex::default();
+        idx.mark_cached("pinned", pinned.clone());
+        idx.set_pinned("pinned", true);
+        idx.mark_cached("stale", stale.clone());
+        for id in ["pinned", "stale"] {
+            idx.entries.get_mut(id).unwrap().last_played_secs = Some(0);
+        }
+        assert_eq!(idx.sweep_stale(7 * 24 * 3600), 1);
+        assert!(pinned.is_file(), "the pinned file must survive");
+        assert!(!stale.exists());
+        assert_eq!(idx.cached_path("pinned"), Some(pinned.clone()));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn pin_flag_round_trips_through_save_and_load() {
+        let dir = scratch_dir("pin-roundtrip");
+        let mut idx = CacheIndex::default();
+        idx.set_pinned("pinned-song", true);
+        idx.set_pinned("plain-song", false);
+        save_in(&dir, &idx).unwrap();
+        let loaded = load_in(&dir);
+        assert!(loaded.is_pinned("pinned-song"));
+        assert!(!loaded.is_pinned("plain-song"));
+        assert!(!loaded.is_pinned("unknown"));
+        assert_eq!(loaded.pinned_ids().collect::<Vec<_>>(), ["pinned-song"]);
+        // and unpinning persists the same way
+        let mut loaded = loaded;
+        loaded.set_pinned("pinned-song", false);
+        save_in(&dir, &loaded).unwrap();
+        assert!(!load_in(&dir).is_pinned("pinned-song"));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// A followed artist's tracks are pinned before the transfer
+    /// starts, so the flag has to outlive the two writes that arrive
+    /// later: `remember_download` (manifest) and `mark_cached` (the
+    /// handoff). Both only touch their own fields.
+    #[test]
+    fn pinning_before_the_download_survives_remember_download_and_mark_cached() {
+        let dir = scratch_dir("pin-pre-download");
+        let path = dir.join("later.zst");
+        fs::write(&path, b"audio").unwrap();
+        let mut idx = CacheIndex::default();
+        idx.set_pinned("later", true);
+        idx.remember_download(
+            "later",
+            DownloadSource {
+                server_url: "https://music.example/base".into(),
+                username: "listener".into(),
+                title: "A song".into(),
+                artist: "An artist".into(),
+                album: "An album".into(),
+            },
+        );
+        idx.mark_cached("later", path.clone());
+        assert!(idx.is_pinned("later"));
+        save_in(&dir, &idx).unwrap();
+        assert!(load_in(&dir).is_pinned("later"));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// Manifests written before `pinned` and `DownloadSource::album`
+    /// existed still load: both fields default, nothing else is
+    /// dropped. Checked on both index shapes (ndjson and the legacy
+    /// toml).
+    #[test]
+    fn an_index_written_before_pinned_and_album_existed_still_loads() {
+        let dir = scratch_dir("legacy-manifest");
+        let file = dir.join("a.opus.zst");
+        fs::write(&file, b"audio").unwrap();
+        let ndjson = concat!(
+            "{\"wim_index\":1}\n",
+            "{\"id\":\"song-1\",\"play_count\":2,\"play_days\":[20000,20001],",
+            "\"last_played_secs\":10,\"cached_path\":\"%FILE%\",",
+            "\"cached_at_secs\":5,\"download_source\":{\"server_url\":\"https://music.example/base\",",
+            "\"username\":\"listener\",\"title\":\"A song\",\"artist\":\"An artist\"}}\n",
+        )
+        .replace("%FILE%", &file.to_string_lossy());
+        let idx = parse_index_body(&ndjson);
+        assert_eq!(idx.play_count("song-1"), 2);
+        assert!(!idx.is_pinned("song-1"));
+        let (id, source) = idx.download_manifest().next().unwrap();
+        assert_eq!(id, "song-1");
+        assert_eq!(source.album, "");
+        assert_eq!(idx.downloaded_tracks().count(), 1);
+
+        let legacy = concat!(
+            "[entries.song-2]\n",
+            "play_count = 1\n",
+            "[entries.song-2.download_source]\n",
+            "server_url = \"https://music.example/base\"\n",
+            "username = \"listener\"\n",
+            "title = \"B song\"\n",
+            "artist = \"An artist\"\n",
+        );
+        let parsed: CacheIndex = toml::from_str(legacy).unwrap();
+        assert_eq!(parsed.play_count("song-2"), 1);
+        assert!(!parsed.is_pinned("song-2"));
+        let (_, source) = parsed.download_manifest().next().unwrap();
+        assert_eq!(source.album, "");
         fs::remove_dir_all(dir).ok();
     }
 
@@ -2644,6 +2878,7 @@ mod tests {
                     cached_path: row.cached_path.map(Cow::into_owned),
                     cached_at_secs: row.cached_at_secs,
                     download_source: row.download_source,
+                    pinned: row.pinned,
                 },
             );
         }
@@ -2853,6 +3088,7 @@ mod tests {
                         .then(|| format!("/home/u/.cache/wim/tracks/track-id-{t:08}.mp3")),
                     cached_at_secs: (t % 10 == 0).then_some(1_700_000_000),
                     download_source: None,
+                    pinned: false,
                 },
             );
         }

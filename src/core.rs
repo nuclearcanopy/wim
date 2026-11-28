@@ -2281,6 +2281,7 @@ pub fn note_playback_started(
         id,
         title,
         artist,
+        album,
         client,
         ..
     } = item
@@ -2330,6 +2331,7 @@ pub fn note_playback_started(
         username: client.username().to_string(),
         title: title.clone(),
         artist: artist.clone(),
+        album: album.clone(),
     };
     if let Ok(mut index) = dctx.cache.lock() {
         index.remember_download(id, source);
@@ -2385,6 +2387,7 @@ pub fn download_tracks(
             id,
             title,
             artist,
+            album,
             client,
             ..
         } = t
@@ -2399,6 +2402,7 @@ pub fn download_tracks(
                     username: client.username().to_string(),
                     title: title.clone(),
                     artist: artist.clone(),
+                    album: album.clone(),
                 },
             );
             manifest_changed = true;
