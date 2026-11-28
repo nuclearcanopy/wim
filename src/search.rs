@@ -329,7 +329,7 @@ impl SearchItem {
 
     /// `None` for local items; the originating server's client for
     /// everything else, for `Corpus::remote_clients`.
-    fn client(&self) -> Option<&Arc<Client>> {
+    pub fn client(&self) -> Option<&Arc<Client>> {
         match self {
             SearchItem::Artist { client, .. }
             | SearchItem::Album { client, .. }
@@ -1067,6 +1067,59 @@ impl Corpus {
         }
     }
 
+    /// One song, idempotently: the same track can arrive by two
+    /// routes (rebuilt from the download manifest by
+    /// `merge_downloaded_songs`, then again from a `search3` or an
+    /// opened album), and the corpus must end up with exactly one row
+    /// for it. Same `remote_keys` gate the batch paths use; returns
+    /// whether this call is the one that landed it.
+    pub fn add_song(&mut self, song: SearchItem) -> bool {
+        let Some((kind, id)) = song.remote_key() else {
+            return false;
+        };
+        if self.remote_keys[kind as usize].contains(id) {
+            return false;
+        }
+        self.push(song);
+        true
+    }
+
+    /// Songs credited to `artist` by exact name, the same match the
+    /// artist page's track column applies to what the server sent
+    /// (see `ui::browse`), so an offline fallback lists exactly what
+    /// the live page would have.
+    pub fn songs_of_artist(&self, artist: &str) -> Vec<SearchItem> {
+        self.items
+            .iter()
+            .filter(|e| matches!(&e.item, SearchItem::Song { artist: a, .. } if a == artist))
+            .map(|e| e.item.clone())
+            .collect()
+    }
+
+    /// Songs on `album` by `artist` (both exact), the remote mirror of
+    /// `core::local_album_tracks` for an album page's offline
+    /// fallback.
+    pub fn songs_of_album(&self, artist: &str, album: &str) -> Vec<SearchItem> {
+        self.items
+            .iter()
+            .filter(|e| {
+                matches!(&e.item, SearchItem::Song { artist: a, album: b, .. }
+                    if a == artist && b == album)
+            })
+            .map(|e| e.item.clone())
+            .collect()
+    }
+
+    /// Albums credited to `artist` by exact name, for the ALBUMS
+    /// column of an artist page opened offline.
+    pub fn albums_of_artist(&self, artist: &str) -> Vec<SearchItem> {
+        self.items
+            .iter()
+            .filter(|e| matches!(&e.item, SearchItem::Album { artist: a, .. } if a == artist))
+            .map(|e| e.item.clone())
+            .collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -1272,6 +1325,65 @@ impl Corpus {
             score_chunk(&self.items, 0, &needle, &mut scratches[0])
         }
     }
+}
+
+/// Rebuilds every downloaded track as an ordinary corpus song, so
+/// search results, artist pages and album pages list it like any other
+/// song and `resolve_playable` serves it from disk with the server
+/// unreachable; there is no separate downloads view. The fields come
+/// from the manifest's `DownloadSource`, which is why that records the
+/// album name too. Called once at startup (after `spawn_warm_from_cache`
+/// hands over) and again per followed-artist batch.
+///
+/// Only entries whose file is really on disk (`downloaded_tracks`) are
+/// merged: an entry with no `cached_path` cannot be played and would
+/// just be a dead row. Entries whose server is no longer configured
+/// are skipped for the same reason. `add_song` keeps this idempotent
+/// when the same track later arrives from `search3` or a live fetch.
+///
+/// `servers` is the fallback for a corpus with no client for an entry
+/// yet (a server whose catalog cache was empty never got one from
+/// `warm_from_cache`); a client already carrying other rows is always
+/// preferred, so every row of one server shares one `Arc<Client>`.
+pub fn merge_downloaded_songs(
+    corpus: &mut Corpus,
+    index: &cache::CacheIndex,
+    servers: &[NavidromeConfig],
+) -> usize {
+    let known = corpus.remote_clients();
+    let mut fresh: Vec<Arc<Client>> = Vec::new();
+    let mut added = 0;
+    for (id, source) in index.downloaded_tracks() {
+        let serves = |c: &Arc<Client>| {
+            crate::subsonic::safe_server_identity(c.base_url()) == source.server_url
+                && c.username() == source.username
+        };
+        let client = known
+            .iter()
+            .chain(fresh.iter())
+            .find(|c| serves(c))
+            .cloned()
+            .or_else(|| {
+                let nav = servers.iter().find(|nav| {
+                    crate::subsonic::safe_server_identity(&nav.url) == source.server_url
+                        && nav.username == source.username
+                })?;
+                let client = Arc::new(Client::new(nav).ok()?);
+                fresh.push(client.clone());
+                Some(client)
+            });
+        let Some(client) = client else {
+            continue;
+        };
+        added += corpus.add_song(SearchItem::Song {
+            id: id.to_string(),
+            title: source.title.clone(),
+            artist: source.artist.clone(),
+            album: source.album.clone(),
+            client,
+        }) as usize;
+    }
+    added
 }
 
 /// Cores to fan scoring out over, asked once rather than per keystroke:
@@ -3418,6 +3530,133 @@ mod tests {
         let names = c.search_names("blade runner !live", 10);
         assert!(!names.is_empty(), "{names:?}");
         assert!(!names.iter().any(|n| n.contains("Live")), "{names:?}");
+    }
+
+    fn nav() -> NavidromeConfig {
+        NavidromeConfig {
+            url: "https://example.invalid".into(),
+            username: "test".into(),
+            password: Some("test".into()),
+            password_file: None,
+            max_bitrate_kbps: None,
+            transcode_format: None,
+        }
+    }
+
+    /// A download manifest with one real file per track, which is what
+    /// `downloaded_tracks` requires before it will list an entry.
+    fn manifest(dir: &std::path::Path, tracks: &[(&str, &str, &str, &str)]) -> cache::CacheIndex {
+        let mut index = cache::CacheIndex::default();
+        for (id, title, artist, album) in tracks {
+            let path = dir.join(format!("{id}.opus.zst"));
+            std::fs::write(&path, b"audio").unwrap();
+            index.mark_cached(id, path);
+            index.remember_download(
+                id,
+                cache::DownloadSource {
+                    server_url: "https://example.invalid".into(),
+                    username: "test".into(),
+                    title: (*title).into(),
+                    artist: (*artist).into(),
+                    album: (*album).into(),
+                },
+            );
+        }
+        index
+    }
+
+    /// The same track arrives by two routes: rebuilt from the download
+    /// manifest at startup (`merge_downloaded_songs`) and later from a
+    /// `search3` (or an opened album). Exactly one row, whichever
+    /// lands first.
+    #[test]
+    fn a_downloaded_song_lands_once_whether_the_merge_or_search3_gets_there_first() {
+        let dir = std::env::temp_dir().join(format!("wim-merge-dedupe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = manifest(
+            &dir,
+            &[("s1", "Unrelated Track", "Someone Else", "Other Album")],
+        );
+        let one_song = || SubsonicSearchResult {
+            artists: Vec::new(),
+            albums: Vec::new(),
+            songs: vec![Song {
+                id: "s1".into(),
+                title: "Unrelated Track".into(),
+                artist: "Someone Else".into(),
+                album: "Other Album".into(),
+                duration: None,
+                genres: Vec::new(),
+            }],
+        };
+
+        let mut c = Corpus::new();
+        assert_eq!(merge_downloaded_songs(&mut c, &index, &[nav()]), 1);
+        c.add_subsonic_search_result(one_song(), &test_client());
+        assert_eq!(ids(&c), ["s1"]);
+        assert_eq!(c.songs_of_artist("Someone Else").len(), 1);
+
+        // and the other order round
+        let mut c = Corpus::new();
+        c.add_subsonic_search_result(one_song(), &test_client());
+        assert_eq!(merge_downloaded_songs(&mut c, &index, &[nav()]), 0);
+        assert_eq!(ids(&c), ["s1"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Only real, playable downloads merge: a manifest entry whose
+    /// transfer never finished has no file behind it, and one cached
+    /// from a server nothing configures any more can never be played
+    /// (or streamed) again.
+    #[test]
+    fn the_cache_merge_skips_uncached_and_unconfigured_entries() {
+        let dir = std::env::temp_dir().join(format!("wim-merge-skips-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut index = manifest(&dir, &[("kept", "Kept", "Bladee", "Cold Visions")]);
+        index.remember_download(
+            "in-flight",
+            cache::DownloadSource {
+                server_url: "https://example.invalid".into(),
+                username: "test".into(),
+                title: "In flight".into(),
+                artist: "Bladee".into(),
+                album: "Cold Visions".into(),
+            },
+        );
+        let gone = dir.join("gone.opus.zst");
+        std::fs::write(&gone, b"audio").unwrap();
+        index.mark_cached("gone", gone);
+        index.remember_download(
+            "gone",
+            cache::DownloadSource {
+                server_url: "https://gone.invalid".into(),
+                username: "test".into(),
+                title: "Gone".into(),
+                artist: "Bladee".into(),
+                album: "Cold Visions".into(),
+            },
+        );
+
+        let mut c = Corpus::new();
+        assert_eq!(merge_downloaded_songs(&mut c, &index, &[nav()]), 1);
+        assert_eq!(ids(&c), ["kept"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The offline page fallbacks match names exactly, the same match
+    /// the live artist page applies to what the server sent, so the
+    /// offline list is the live list.
+    #[test]
+    fn offline_page_lookups_match_artist_and_album_names_exactly() {
+        let c = corpus();
+        assert_eq!(c.songs_of_artist("Someone Else").len(), 1);
+        assert!(c.songs_of_artist("someone else").is_empty());
+        assert!(c.songs_of_artist("Some").is_empty());
+        assert_eq!(c.songs_of_album("Someone Else", "Other Album").len(), 1);
+        assert!(c.songs_of_album("Someone Else", "Blackout").is_empty());
+        assert!(c.songs_of_album("Black Sabbath", "Other Album").is_empty());
+        assert_eq!(c.albums_of_artist("Scorpions").len(), 1);
+        assert!(c.albums_of_artist("scorpions").is_empty());
     }
 }
 
