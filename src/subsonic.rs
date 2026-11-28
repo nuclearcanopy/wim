@@ -33,6 +33,26 @@ const MAX_IDLE_CONNECTIONS_PER_HOST: usize = 16;
 pub(crate) const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Request-layer retry for transient transport failures: the classic
+/// stale keep-alive (Navidrome drops idle pooled sockets and the next
+/// request on one dies instantly), a dns blip, a refused connect.
+/// Only *fast* failures retry: one that already cost `RETRY_FAST_FAIL`
+/// is a slow link or a black hole where another attempt stacks latency
+/// instead of helping, and timeouts never retry at all (a connect
+/// timeout is 10s, a read timeout 30s; the sync layer's probe cadence
+/// owns recovering from those). Worst case added latency is under
+/// ~1.75s and only for fast-failing transport errors.
+const RETRY_MAX_ATTEMPTS: u32 = 3;
+
+const RETRY_FAST_FAIL: Duration = Duration::from_secs(1);
+
+/// Base of the gap before the *second* retry (the first is immediate:
+/// a stale socket fails instantly and a fresh connection is already
+/// the fix). Jittered 1x..2x by `retry_gap` so the 8-way album
+/// fan-out does not synchronize its retries against a recovering
+/// server.
+const RETRY_GAP: Duration = Duration::from_millis(250);
+
 /// A real cover is well under this; a hostile server must not be able to
 /// make decode allocate without bound.
 const MAX_COVER_BYTES: u64 = 32 << 20;
@@ -467,7 +487,52 @@ impl Client {
         req
     }
 
+    /// Every read funnels through here, so the retry in
+    /// `get_with_retries` covers catalog sync, browse opens, search3,
+    /// enrichment and cover art at once without any higher layer
+    /// stacking retries on top (a 60-request sync pass must not become
+    /// up to 180 per interval while a server is down).
     fn get(&self, endpoint: &str, extra: &[(&str, &str)]) -> anyhow::Result<serde_json::Value> {
+        self.get_with_retries(endpoint, extra)
+    }
+
+    /// The attempt loop of `get`. Retries only what `should_retry`
+    /// blesses (fast transport failures, never `star`/`unstar`);
+    /// everything else fails exactly as `get_once` reports it.
+    fn get_with_retries(
+        &self,
+        endpoint: &str,
+        extra: &[(&str, &str)],
+    ) -> anyhow::Result<serde_json::Value> {
+        let mut attempt = 1u32;
+        loop {
+            let started = Instant::now();
+            match self.get_once(endpoint, extra) {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    let failure = e.downcast_ref::<NetError>().map(NetError::failure);
+                    if attempt >= RETRY_MAX_ATTEMPTS
+                        || !should_retry(failure, endpoint, started.elapsed())
+                    {
+                        return Err(e);
+                    }
+                    if attempt > 1 {
+                        thread::sleep(retry_gap(attempt, rand::thread_rng().gen()));
+                    }
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    /// One attempt at `get`: the request, the transport-error mapping
+    /// and the envelope check. Split out from `get_with_retries` so
+    /// the retry policy reads as its own small loop.
+    fn get_once(
+        &self,
+        endpoint: &str,
+        extra: &[(&str, &str)],
+    ) -> anyhow::Result<serde_json::Value> {
         let response = self
             .request(endpoint, extra)
             .call()
@@ -629,8 +694,13 @@ impl Client {
             Err(ureq::Error::Status(status, _)) => return Reachability::HttpError { status },
             Err(ureq::Error::Transport(t)) => {
                 return Reachability::Unreachable {
-                    why: transport_why(&t),
-                }
+                    // the classifier's own words where there are any,
+                    // so this status line and the toasts cannot word
+                    // one outage two ways
+                    why: NetFailure::classify(&t)
+                        .map(|failure| failure.summary().to_string())
+                        .unwrap_or_else(|| transport_why(&t)),
+                };
             }
         };
         match crate::safenet::json_capped::<SubsonicEnvelope>(response, 256 << 20) {
@@ -1117,9 +1187,10 @@ struct SubsonicError {
 /// network.
 ///
 /// No variant carries a url, a token, a salt, or any text the *server*
-/// chose. `why` comes from `transport_why`, the summaries below are
-/// our own words, and the codes are numbers; see `request_failed` for
-/// why that matters here.
+/// chose. `why` is `NetFailure`'s own summary where the failure
+/// classifies and the redacted `transport_why` otherwise; the
+/// summaries below are our own words, and the codes are numbers; see
+/// `request_failed` for why that matters here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reachability {
     /// Answered `ping` with `status: "ok"`: reachable, and these
@@ -1198,17 +1269,400 @@ impl Reachability {
     }
 }
 
-/// Why a request failed, without the url it failed on. ureq's error
-/// text starts with the whole request url, and every url in here
-/// carries `u=`, the per-request auth token and its salt, which is
-/// `md5(password + salt)` next to the salt that made it; these errors
-/// are user-visible (`catalog::fetched` wraps them and the event loop
-/// toasts them), so the url is dropped and the status or transport
-/// cause kept. Mirrors ureq's own kind/message/source wording.
+/// What a transport failure says about the network, classified where
+/// the error is created so every caller can say the same short thing.
+/// A name that does not resolve and "the networking is down" present
+/// identically (a dead network fails its resolver first), so
+/// `HostNotFound` covers both and its wording says so. Failures that
+/// are not about reaching the server at all (http statuses, bad
+/// headers, a bad url) classify as nothing and keep their existing
+/// text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetFailure {
+    /// The host name did not resolve: a typo'd name, or the network is
+    /// down and its resolver with it.
+    HostNotFound,
+    /// The name resolved but nothing accepted the connection: refused,
+    /// unreachable, or the interface is gone.
+    NoConnection,
+    /// A connect or read deadline passed: there may be a route, but
+    /// nothing answered in time.
+    Timeout,
+}
+
+impl NetFailure {
+    /// From ureq's structured kind and source, never string matching:
+    /// ureq maps resolution failures to `ErrorKind::Dns` and connect
+    /// failures to `ErrorKind::ConnectionFailed`, and a timeout is a
+    /// timeout whichever of the two wrapped it (ureq wraps a connect
+    /// timeout as `ConnectionFailed` and a read timeout as `Io`, both
+    /// carrying an `io::Error` of kind `TimedOut`; `WouldBlock` is
+    /// what a socket deadline is on some platforms).
+    fn from_parts(
+        kind: ureq::ErrorKind,
+        source: Option<&(dyn std::error::Error + 'static)>,
+    ) -> Option<NetFailure> {
+        let io = source.and_then(|s| s.downcast_ref::<std::io::Error>());
+        if matches!(
+            io.map(|e| e.kind()),
+            Some(std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
+        ) {
+            return Some(NetFailure::Timeout);
+        }
+        // a connection that died under us mid-request (a stale pooled
+        // keep-alive is the common case) is the connection gone: get
+        // a new one. a refused *connect* is deliberately not in this
+        // list: it arrives as `ConnectionFailed` and classifies
+        // below, while one surfacing under `Io` is a mid-phase
+        // artifact rather than a reachability verdict.
+        if matches!(
+            io.map(|e| e.kind()),
+            Some(
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::NotConnected
+            )
+        ) {
+            return Some(NetFailure::NoConnection);
+        }
+        match kind {
+            ureq::ErrorKind::Dns => Some(NetFailure::HostNotFound),
+            ureq::ErrorKind::ConnectionFailed => Some(NetFailure::NoConnection),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn classify(t: &ureq::Transport) -> Option<NetFailure> {
+        Self::from_parts(t.kind(), std::error::Error::source(t))
+    }
+
+    /// The short human cause, the part after "can't reach {host}: ".
+    /// Wording lives here rather than at the call sites so the toast,
+    /// the artist page and the profile manager cannot word one
+    /// outcome three ways.
+    pub fn summary(self) -> &'static str {
+        match self {
+            // wrong name and "networking is down" cannot be told
+            // apart from here, so the wording covers both
+            NetFailure::HostNotFound => "server not found (check your network connection)",
+            NetFailure::NoConnection => {
+                "connection refused or unreachable (check the server and your network)"
+            }
+            NetFailure::Timeout => "timed out (check the server and your network)",
+        }
+    }
+
+    /// Whether `get_with_retries` may try this again on a fresh
+    /// connection. Only fast-failing "could not reach it at all"
+    /// kinds: a stale socket or a dns blip fixes itself, while
+    /// `Timeout` already cost a connect (10s) or read (30s) deadline
+    /// and is the sync layer's to recover from.
+    pub fn retryable(self) -> bool {
+        matches!(self, NetFailure::HostNotFound | NetFailure::NoConnection)
+    }
+}
+
+/// The one line a network failure shows the user: which host, and what
+/// the network did. The request name is deliberately not in it (the
+/// caller's own context words that better); see `NetError`.
+fn net_line(host: &str, failure: NetFailure) -> String {
+    format!("can't reach {host}: {}", failure.summary())
+}
+
+/// A request that failed because the network could not carry it.
+/// `Display` is the whole user-facing line and nothing else: the raw
+/// ureq text ("Dns Failed: resolve dns name 'host:443': failed to
+/// look up ...") reads as an internal error to anyone but us. The
+/// request name and the redacted technical cause ride along as the
+/// error's `source`, so `format!("{e:#}")` and `{:?}` debugging still
+/// say which request failed and what ureq actually saw. Callers must
+/// not prefix this again (see `catalog::fetched`).
+#[derive(Debug)]
+pub struct NetError {
+    endpoint: String,
+    host: String,
+    failure: NetFailure,
+    detail: NetErrorDetail,
+}
+
+/// The redacted technical half of a `NetError`: the endpoint plus
+/// `transport_why`'s kind/message/source. Never part of `Display`,
+/// only reachable through the error chain.
+#[derive(Debug)]
+struct NetErrorDetail(String);
+
+impl std::fmt::Display for NetErrorDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NetErrorDetail {}
+
+impl NetError {
+    pub(crate) fn new(endpoint: &str, host: &str, failure: NetFailure, detail: &str) -> Self {
+        NetError {
+            endpoint: endpoint.to_string(),
+            host: host.to_string(),
+            failure,
+            detail: NetErrorDetail(detail.to_string()),
+        }
+    }
+
+    /// Which api call failed ("getArtists"). Kept out of `Display`
+    /// (it is jargon and the caller names the action), but assertions
+    /// and debugging still get it.
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    pub fn failure(&self) -> NetFailure {
+        self.failure
+    }
+}
+
+impl std::fmt::Display for NetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&net_line(&self.host, self.failure))
+    }
+}
+
+impl std::error::Error for NetError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.detail)
+    }
+}
+
+/// Why a request failed. A transport failure that is about reaching
+/// the server at all becomes a `NetError` (one short human line; the
+/// technical cause demoted to its source chain); everything else keeps
+/// the wording it always had, which for ureq errors is the kind/
+/// message/source without the url. The url can never be formatted
+/// into anything: every url here carries `u=`, the per-request auth
+/// token and its salt, which is `md5(password + salt)` next to the
+/// salt that made it; these errors are user-visible (`catalog::fetched`
+/// hands them to the event loop, which toasts them).
 pub(crate) fn request_failed(endpoint: &str, e: ureq::Error) -> anyhow::Error {
     match e {
         ureq::Error::Status(code, _) => anyhow::anyhow!("{endpoint}: http {code}"),
-        ureq::Error::Transport(t) => anyhow::anyhow!("{endpoint}: {}", transport_why(&t)),
+        ureq::Error::Transport(t) => match NetFailure::classify(&t) {
+            Some(failure) => anyhow::Error::new(NetError::new(
+                endpoint,
+                &transport_host(&t),
+                failure,
+                &format!("{endpoint}: {}", transport_why(&t)),
+            )),
+            None => anyhow::anyhow!("{endpoint}: {}", transport_why(&t)),
+        },
+    }
+}
+
+/// Whether a failed attempt deserves another one. Pure, so the whole
+/// policy is one truth table: only classified transport failures that
+/// `NetFailure::retryable` blesses, only when the attempt failed fast
+/// (a slow failure is a slow link or a black hole, where stacking more
+/// attempts stacks latency), and never the two write endpoints
+/// (`star`/`unstar` drive an optimistic ui whose failure revert must
+/// surface at once, not after a silent retry).
+fn should_retry(failure: Option<NetFailure>, endpoint: &str, attempt_elapsed: Duration) -> bool {
+    if matches!(endpoint, "star" | "unstar") {
+        return false;
+    }
+    // `None` means not a transport failure at all (http status, bad
+    // json, a subsonic error envelope): the server answered, so
+    // asking again would not change the answer.
+    failure.is_some_and(NetFailure::retryable) && attempt_elapsed < RETRY_FAST_FAIL
+}
+
+/// How long to wait before retrying after `failed_attempts` failures
+/// (so before the second attempt overall): immediately, since a stale
+/// socket fails instantly and a fresh connection is already the fix.
+/// Before any later attempt, `RETRY_GAP` plus 0..`RETRY_GAP` of
+/// jitter, so concurrent fan-out workers do not synchronize their
+/// retries against a recovering server. `jitter` is clamped to 0..1.
+fn retry_gap(failed_attempts: u32, jitter: f64) -> Duration {
+    if failed_attempts <= 1 {
+        return Duration::ZERO;
+    }
+    RETRY_GAP + Duration::from_secs_f64(RETRY_GAP.as_secs_f64() * jitter.clamp(0.0, 1.0))
+}
+
+#[cfg(test)]
+mod retry_policy_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn cfg(url: &str) -> NavidromeConfig {
+        NavidromeConfig {
+            url: url.into(),
+            username: "ana".into(),
+            password: Some("pw".into()),
+            password_file: None,
+            max_bitrate_kbps: None,
+            transcode_format: None,
+        }
+    }
+
+    /// The policy in one table: only classified connectivity failures
+    /// that failed fast retry. A timeout already cost its deadline,
+    /// a slow failure is a slow link where stacking attempts stacks
+    /// latency, an answered request is not a transport failure at all,
+    /// and the two optimistic-ui writes surface their revert at once.
+    #[test]
+    fn only_fast_connectivity_failures_are_retried() {
+        let fast = Duration::from_millis(200);
+        for endpoint in ["ping", "getAlbum", "getAlbumList2", "search3", "getArtist"] {
+            assert!(
+                should_retry(Some(NetFailure::HostNotFound), endpoint, fast),
+                "{endpoint}"
+            );
+            assert!(
+                should_retry(Some(NetFailure::NoConnection), endpoint, fast),
+                "{endpoint}"
+            );
+            assert!(
+                !should_retry(Some(NetFailure::Timeout), endpoint, fast),
+                "{endpoint}"
+            );
+            assert!(
+                !should_retry(Some(NetFailure::NoConnection), endpoint, RETRY_FAST_FAIL),
+                "{endpoint}"
+            );
+        }
+        assert!(!should_retry(None, "ping", fast));
+        for endpoint in ["star", "unstar"] {
+            assert!(
+                !should_retry(Some(NetFailure::NoConnection), endpoint, fast),
+                "{endpoint}"
+            );
+        }
+    }
+
+    /// The gap before the second attempt is immediate (a stale socket
+    /// fails instantly and a fresh connection is already the fix);
+    /// later ones are `RETRY_GAP` jittered 1x..2x, with the jitter
+    /// clamped rather than stretching the gap.
+    #[test]
+    fn the_first_retry_is_immediate_and_later_ones_jitter() {
+        for jitter in [0.0, 0.5, 1.0] {
+            assert_eq!(retry_gap(1, jitter), Duration::ZERO);
+        }
+        assert_eq!(retry_gap(2, 0.0), RETRY_GAP);
+        assert_eq!(retry_gap(2, 0.5), RETRY_GAP + RETRY_GAP / 2);
+        assert_eq!(retry_gap(2, 1.0), RETRY_GAP * 2);
+        assert_eq!(retry_gap(3, 0.0), RETRY_GAP);
+        assert_eq!(retry_gap(2, -1.0), RETRY_GAP);
+        assert_eq!(retry_gap(2, 3.0), RETRY_GAP * 2);
+    }
+
+    /// Reads one request off the connection (through its blank line).
+    fn read_request(reader: &mut BufReader<TcpStream>) -> bool {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return false;
+        }
+        loop {
+            let mut header = String::new();
+            match reader.read_line(&mut header) {
+                Ok(0) => return false,
+                Ok(_) if header.trim().is_empty() => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    }
+
+    /// One connection's worth of requests: the first request overall
+    /// is answered by hanging up mid-request (the stale socket), every
+    /// later one with an ok envelope. `requests` counts what the
+    /// server actually read.
+    fn serve(stream: TcpStream, requests: &AtomicUsize) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        loop {
+            if !read_request(&mut reader) {
+                return;
+            }
+            if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                return;
+            }
+            let body = r#"{"subsonic-response":{"status":"ok"}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            if writer.write_all(response.as_bytes()).is_err() {
+                return;
+            }
+            let _ = writer.flush();
+        }
+    }
+
+    /// The stale keep-alive case end to end: one call, one dead
+    /// socket, one retry on a fresh connection, and the call still
+    /// succeeds at the cost of exactly one more request. ureq itself
+    /// only retransmits on *recycled* connections, so a first request
+    /// dying like this is all ours to retry.
+    #[test]
+    fn a_stale_socket_is_retried_on_a_fresh_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (counted, accepted) = (requests.clone(), connections.clone());
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let counted = counted.clone();
+                thread::spawn(move || serve(stream, &counted));
+            }
+        });
+
+        let client = Client::new(&cfg(&url)).unwrap();
+        client.ping().expect("the retry must still answer the call");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "one attempt died mid-request, one answered"
+        );
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            2,
+            "the retry must not reuse the dead socket"
+        );
+    }
+}
+
+/// The one short line for a transport failure, or `None` when it is
+/// not about reaching the server at all (then the caller keeps the
+/// technical text). Shared with `download::transfer_failed`, so the
+/// json and streaming paths cannot word one outage two ways.
+pub(crate) fn transport_friendly(t: &ureq::Transport) -> Option<String> {
+    let failure = NetFailure::classify(t)?;
+    Some(net_line(&transport_host(t), failure))
+}
+
+/// The host (plus a non-default port) a transport error happened on,
+/// taken from the failing url. Only the host: the url's query carries
+/// `u=`, `t=` and `s=` and may never be formatted whole. Transport
+/// errors that carry no url at all fall back to the generic wording.
+fn transport_host(t: &ureq::Transport) -> String {
+    let Some(url) = t.url() else {
+        return "the server".to_string();
+    };
+    let Some(host) = url.host_str() else {
+        return "the server".to_string();
+    };
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
     }
 }
 
@@ -1243,10 +1697,12 @@ pub fn insecure_transport_warning(url: &str) -> Option<String> {
 }
 
 /// A transport failure's kind, message and source, which is everything
-/// ureq's own `Display` says *except* the url it leads with. Shared
-/// with `Reachability::Unreachable`, so both paths are redacted by the
-/// same code rather than by two that have to agree.
-fn transport_why(t: &ureq::Transport) -> String {
+/// ureq's own `Display` says *except* the url it leads with. The
+/// technical detail behind `NetError` (and the fallback for transport
+/// failures `NetFailure` does not classify); shared with
+/// `download::transfer_failed`, so every path is redacted by the same
+/// code rather than by copies that have to agree.
+pub(crate) fn transport_why(t: &ureq::Transport) -> String {
     let mut why = t.kind().to_string();
     if let Some(message) = t.message() {
         why.push_str(": ");
@@ -1263,7 +1719,12 @@ fn transport_why(t: &ureq::Transport) -> String {
 /// actually works instead of silently failing to connect; defaults to
 /// https, since that's the sane assumption for anything reachable from
 /// outside localhost. Trailing slashes are trimmed either way.
-pub(crate) fn normalize_url(url: &str) -> String {
+/// The configured url normalized to `https://` with no trailing
+/// slash, so equality means "the same server" and comparing two
+/// configs is a one-liner. This is also the form `Client::base_url`
+/// and every offline-server set use, since the raw config spelling
+/// and the client's url differ.
+pub fn normalize_url(url: &str) -> String {
     let trimmed = url.trim().trim_end_matches('/');
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_string()
@@ -1689,7 +2150,8 @@ mod reachability_tests {
 /// carries `u=`, the per-request auth token and its salt; these errors
 /// are shown (`catalog::fetched` wraps them and the event loop pushes
 /// them as notifications), so the url cannot be in them. The status
-/// code or the transport cause is the part worth keeping.
+/// code or a short human network summary is the part worth keeping;
+/// the raw transport cause is demoted to the error chain.
 #[cfg(test)]
 mod request_error_tests {
     use super::*;
@@ -1730,7 +2192,9 @@ mod request_error_tests {
     }
 
     /// The other variant: a server that is not there fails in
-    /// transport, which puts the url in its text the same way.
+    /// transport, which puts the url in its text the same way. The
+    /// message is now the classifier's short line, so which request
+    /// failed is asserted on the error itself rather than in the text.
     #[test]
     fn an_unreachable_server_names_the_request_without_its_url() {
         // bound to claim a port, then dropped, so nothing answers on it
@@ -1738,17 +2202,127 @@ mod request_error_tests {
         let url = format!("http://{}", dead.local_addr().unwrap());
         drop(dead);
         let client = Client::new(&cfg(&url)).unwrap();
-        let err = client.all_artists().unwrap_err().to_string();
+        let err = client.all_artists().unwrap_err();
+        let shown = err.to_string();
         assert!(
-            !err.contains('?'),
+            !shown.contains('?'),
             "the request url is in the error, and it carries u=, t= and s="
         );
-        assert!(!err.contains("ana"), "nor may the username be");
+        assert!(!shown.contains("ana"), "nor may the username be");
         assert!(
-            err.to_lowercase().contains("connection"),
-            "the cause still has to survive"
+            shown.to_lowercase().contains("connection"),
+            "the cause still has to survive: {shown}"
         );
-        assert!(err.contains("getArtists"), "and which request it was");
+        assert!(
+            shown.starts_with("can't reach 127.0.0.1:"),
+            "the host has to be named: {shown}"
+        );
+        let net = err
+            .downcast_ref::<NetError>()
+            .expect("a refused connection classifies as a network failure");
+        assert_eq!(net.endpoint(), "getArtists", "and which request it was");
+        assert_eq!(net.failure(), NetFailure::NoConnection);
+    }
+
+    /// The complaint this fixes: a name that does not resolve must not
+    /// reach the user as "Dns Failed: resolve dns name 'host:443':
+    /// failed to look up ...".
+    #[test]
+    fn a_dns_failure_reads_as_server_not_found() {
+        // .invalid never resolves (rfc 2606), whatever the network does
+        let client = Client::new(&cfg("https://wim-nonexistent.invalid")).unwrap();
+        let err = client.all_artists().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "can't reach wim-nonexistent.invalid: server not found (check your network connection)"
+        );
+        let net = err
+            .downcast_ref::<NetError>()
+            .expect("a resolution failure classifies as a network failure");
+        assert_eq!(net.failure(), NetFailure::HostNotFound);
+        assert_eq!(
+            net.endpoint(),
+            "getArtists",
+            "still says which request it was"
+        );
+    }
+
+    /// The classifier reads ureq's structured kind and source, not its
+    /// text. These are the shapes ureq 2 actually produces: a connect
+    /// timeout is wrapped as `ConnectionFailed` and a read timeout as
+    /// `Io`, both carrying an `io::Error` of kind `TimedOut`.
+    #[test]
+    fn transport_failures_classify_without_string_matching() {
+        let timed = std::io::Error::new(std::io::ErrorKind::TimedOut, "stalled");
+        let eagain = std::io::Error::new(std::io::ErrorKind::WouldBlock, "eagain");
+        let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
+        let timed: &(dyn std::error::Error + 'static) = &timed;
+        let eagain: &(dyn std::error::Error + 'static) = &eagain;
+        let refused: &(dyn std::error::Error + 'static) = &refused;
+        for (kind, source, want) in [
+            (ureq::ErrorKind::Dns, None, Some(NetFailure::HostNotFound)),
+            (
+                ureq::ErrorKind::ConnectionFailed,
+                None,
+                Some(NetFailure::NoConnection),
+            ),
+            (
+                ureq::ErrorKind::ConnectionFailed,
+                Some(timed),
+                Some(NetFailure::Timeout),
+            ),
+            (ureq::ErrorKind::Io, Some(timed), Some(NetFailure::Timeout)),
+            (ureq::ErrorKind::Io, Some(eagain), Some(NetFailure::Timeout)),
+            // not about reaching the server: those keep the text they
+            // always had rather than reading as a network problem
+            (ureq::ErrorKind::Io, Some(refused), None),
+            (ureq::ErrorKind::BadStatus, None, None),
+            (ureq::ErrorKind::BadHeader, None, None),
+            (ureq::ErrorKind::HTTP, None, None),
+            (ureq::ErrorKind::InvalidUrl, None, None),
+        ] {
+            assert_eq!(NetFailure::from_parts(kind, source), want, "{kind:?}");
+        }
+    }
+
+    /// Each cause words itself, since one wording for three causes is
+    /// the bug this type exists to prevent.
+    #[test]
+    fn each_network_cause_words_itself() {
+        assert_eq!(
+            NetFailure::HostNotFound.summary(),
+            "server not found (check your network connection)"
+        );
+        assert_eq!(
+            NetFailure::NoConnection.summary(),
+            "connection refused or unreachable (check the server and your network)"
+        );
+        assert_eq!(
+            NetFailure::Timeout.summary(),
+            "timed out (check the server and your network)"
+        );
+    }
+
+    /// The whole point: one short human line for the user, with the
+    /// technical cause demoted to the error chain where debugging can
+    /// still reach it.
+    #[test]
+    fn a_network_failure_is_short_for_the_user_and_keeps_the_detail_for_debugging() {
+        let err = anyhow::Error::new(NetError::new(
+            "getArtists",
+            "navidrome.ankhseraph.com",
+            NetFailure::HostNotFound,
+            "getArtists: Dns Failed: resolve dns name 'navidrome.ankhseraph.com:443': failed to look up address information",
+        ));
+        assert_eq!(
+            err.to_string(),
+            "can't reach navidrome.ankhseraph.com: server not found (check your network connection)"
+        );
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("getArtists: Dns Failed"),
+            "the technical cause stays reachable through the chain: {chain}"
+        );
     }
 
     /// Cover art bypasses `get` (it is not json) and so needs the

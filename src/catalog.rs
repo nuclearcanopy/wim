@@ -200,6 +200,11 @@ pub fn fetched<T>(
 ) -> Result<Vec<T>, String> {
     match joined {
         Ok(Ok(v)) => Ok(v),
+        // a network failure's message is already the whole line
+        // ("can't reach {host}: ..."), so it is handed on as-is:
+        // prefixing it with "{what} failed: " words the same fact
+        // twice, and the event loop names the server above it anyway.
+        Ok(Err(e)) if e.downcast_ref::<subsonic::NetError>().is_some() => Err(e.to_string()),
         Ok(Err(e)) => Err(format!("{what} failed: {e}")),
         Err(_) => Err(format!("{what} panicked")),
     }
@@ -496,6 +501,25 @@ mod fetch_outcome_tests {
         let got = fetched(failed, "artists");
         assert!(got.is_err(), "a failed fetch must not read as empty");
         assert!(got.unwrap_err().contains("502"), "the cause should survive");
+    }
+
+    /// A network failure's message is already the whole line, so
+    /// prefixing it with "{what} failed: " would word the same fact
+    /// twice (and the event loop names the server above it already).
+    #[test]
+    fn a_network_failure_is_handed_on_as_one_line() {
+        let failed: thread::Result<anyhow::Result<Vec<u8>>> =
+            Ok(Err(anyhow::Error::new(subsonic::NetError::new(
+                "getArtists",
+                "navidrome.ankhseraph.com",
+                subsonic::NetFailure::HostNotFound,
+                "getArtists: Dns Failed: resolve dns name 'navidrome.ankhseraph.com:443'",
+            ))));
+        let got = fetched(failed, "artists").unwrap_err();
+        assert_eq!(
+            got,
+            "can't reach navidrome.ankhseraph.com: server not found (check your network connection)"
+        );
     }
 
     #[test]

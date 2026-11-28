@@ -264,24 +264,16 @@ fn ext_for_content_type(ct: Option<&str>) -> &'static str {
 /// Why a transfer failed, without the url it failed on. ureq's text for
 /// both error variants starts with the whole request url, and a stream
 /// url carries `u=`, `t=md5(password + salt)` and that salt; main.rs
-/// toasts this string, so the url is dropped and the status or the
-/// transport cause kept. Twin of `subsonic::request_failed`, which the
-/// json path already goes through.
+/// toasts this string as "download failed: <track>: <error>", so the
+/// url is dropped and the status or the transport cause kept. The
+/// transport half is `subsonic`'s own classifier and redactor (the
+/// twin of `subsonic::request_failed`), so one outage cannot word
+/// itself two ways between the json and streaming paths.
 fn transfer_failed(e: ureq::Error) -> String {
     match e {
         ureq::Error::Status(code, _) => format!("http {code}"),
-        ureq::Error::Transport(t) => {
-            let mut why = t.kind().to_string();
-            if let Some(message) = t.message() {
-                why.push_str(": ");
-                why.push_str(message);
-            }
-            if let Some(source) = std::error::Error::source(&t) {
-                why.push_str(": ");
-                why.push_str(&source.to_string());
-            }
-            why
-        }
+        ureq::Error::Transport(t) => crate::subsonic::transport_friendly(&t)
+            .unwrap_or_else(|| crate::subsonic::transport_why(&t)),
     }
 }
 
