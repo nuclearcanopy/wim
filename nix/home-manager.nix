@@ -372,6 +372,22 @@ in
       '';
     };
 
+    autoDownloadArtists = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      example = [ "Bladee" "Ecco2k" ];
+      description = ''
+        Artists wim follows by exact name (matched case-insensitively)
+        on every configured Navidrome/Subsonic server: their whole
+        discography is downloaded in the background after each connect,
+        incrementally, and pinned against cache eviction (see
+        cacheEvictionDays and the offline cache budget, which still
+        applies to unpinned downloads). Downloaded tracks behave like
+        ordinary songs everywhere: searchable, listable and playable
+        from disk with the server unreachable.
+      '';
+    };
+
     mouse = mkOption {
       type = types.bool;
       default = true;
@@ -394,6 +410,7 @@ in
       };
       album_art = cfg.albumArt;
       library_paths = cfg.libraryPaths;
+      auto_download_artists = cfg.autoDownloadArtists;
       crossfade_enabled = cfg.crossfadeEnabled;
       crossfade_seconds = cfg.crossfadeSeconds;
       subtitles = {

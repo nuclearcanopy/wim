@@ -243,6 +243,16 @@ pub struct Config {
     /// Codec requested for offline downloads: opus, aac, mp3, or flac.
     #[serde(default = "default_offline_download_format")]
     pub offline_download_format: String,
+    /// Artists (matched by exact name, case-insensitively, on every
+    /// configured Navidrome/Subsonic server) whose full discography is
+    /// downloaded in the background after each connect and pinned
+    /// against cache eviction, so the whole discography stays on disk
+    /// while ordinary downloads are recycled. Downloaded tracks are
+    /// ordinary songs everywhere (searchable, listable, playable from
+    /// disk with the server unreachable); there is no separate
+    /// downloads view.
+    #[serde(default)]
+    pub auto_download_artists: Vec<String>,
     /// Click to focus a pane or press a control, drag the scrubber,
     /// wheel to scroll a list. On by default, but still a switch:
     /// capture hands the terminal's own click-drag text selection to
@@ -712,6 +722,7 @@ impl Default for Config {
             offline_cache_max_bytes: default_offline_cache_max_bytes(),
             offline_download_bitrate_kbps: default_offline_download_bitrate_kbps(),
             offline_download_format: default_offline_download_format(),
+            auto_download_artists: Vec::new(),
             mouse: default_mouse(),
             reduced_motion: false,
         }
@@ -856,6 +867,7 @@ const KNOWN_KEYS: &[&str] = &[
     "offline_cache_max_bytes",
     "offline_download_bitrate_kbps",
     "offline_download_format",
+    "auto_download_artists",
     "mouse",
     "reduced_motion",
 ];
@@ -1176,6 +1188,22 @@ blur = nan
         assert_eq!(defaults.cfg.offline_download_format, "opus");
     }
 
+    /// The declarative followed-artist list: parsed from toml like
+    /// every other list, and empty when not configured (no server is
+    /// ever asked to download anything by default).
+    #[test]
+    fn auto_download_artists_parses_and_defaults_to_empty() {
+        assert!(Config::default().auto_download_artists.is_empty());
+        let defaults = validate("").unwrap();
+        assert!(defaults.cfg.auto_download_artists.is_empty());
+        let loaded = validate("auto_download_artists = [\"Bladee\", \"Ecco2k\"]\n").unwrap();
+        assert_eq!(
+            loaded.cfg.auto_download_artists,
+            ["Bladee".to_string(), "Ecco2k".to_string()]
+        );
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    }
+
     #[test]
     fn a_tight_storage_budget_adaptively_caps_the_lossy_download_bitrate() {
         let gib = 1024 * 1024 * 1024u64;
@@ -1292,6 +1320,7 @@ pasword = "x"
             offline_cache_max_bytes: 10 * 1024 * 1024 * 1024,
             offline_download_bitrate_kbps: 192,
             offline_download_format: "opus".into(),
+            auto_download_artists: vec!["Bladee".into()],
             mouse: true,
             reduced_motion: false,
         };
