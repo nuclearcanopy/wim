@@ -372,6 +372,14 @@ pub enum ArtistLoad {
     /// Best-effort, `None` when the server has no biography.
     Bio(Option<String>),
     Album(ArtistAlbumTracks),
+    /// Every album fetch is done. `failed` counts the albums whose
+    /// tracks could not be fetched (one unreadable album is not worth
+    /// a toast, but a page where *every* album failed is not an empty
+    /// artist either). Sent once, by the last worker to finish (or
+    /// immediately for an artist with no albums).
+    Finished {
+        failed: usize,
+    },
 }
 
 /// `getArtistInfo2`, both halves. The `similarArtist` list is
@@ -1085,10 +1093,13 @@ impl Client {
     /// Drive it with `try_recv` from the event loop. Each
     /// `ArtistLoad::Album` carries one album's tracks and its `index`
     /// into the returned list (completions arrive out of order);
-    /// `ArtistLoad::Bio` arrives at most once. `Disconnected` means
-    /// every fetch finished. Dropping the receiver (closing the view)
-    /// stops the workers at their next send, so a navigate-away costs
-    /// at most one more in-flight request per worker.
+    /// `ArtistLoad::Bio` arrives at most once. `ArtistLoad::Finished`
+    /// arrives exactly once, after every album fetch, and carries how
+    /// many of them failed; the channel closing (every sender gone)
+    /// additionally means the bio is done too. Dropping the receiver
+    /// (closing the view) stops the workers at their next send, so a
+    /// navigate-away costs at most one more in-flight request per
+    /// worker.
     pub fn stream_artist_tracks(
         &self,
         artist_id: &str,
@@ -1103,22 +1114,44 @@ impl Client {
         // while one worker finishes the rest of the page alone.
         let queue = Arc::new(albums.clone());
         let next = Arc::new(AtomicUsize::new(0));
+        // the completion signal: whoever finishes last reports, so
+        // `Finished` needs no extra thread or join handle.
+        let unfinished = Arc::new(AtomicUsize::new(workers));
+        let failed_total = Arc::new(AtomicUsize::new(0));
         for _ in 0..workers {
             let client = self.clone();
             let tx = tx.clone();
             let (queue, next) = (queue.clone(), next.clone());
-            thread::spawn(move || loop {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some(album) = queue.get(index) else {
-                    return;
-                };
-                let Some(tracks) = client.album_tracks(index, album) else {
-                    continue;
-                };
-                if tx.send(ArtistLoad::Album(tracks)).is_err() {
-                    return;
+            let (unfinished, failed_total) = (unfinished.clone(), failed_total.clone());
+            thread::spawn(move || {
+                let mut failed = 0usize;
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(album) = queue.get(index) else {
+                        break;
+                    };
+                    let Some(tracks) = client.album_tracks(index, album) else {
+                        failed += 1;
+                        continue;
+                    };
+                    if tx.send(ArtistLoad::Album(tracks)).is_err() {
+                        // the receiver is gone (view closed): there is
+                        // nobody to tell about completion either.
+                        return;
+                    }
+                }
+                failed_total.fetch_add(failed, Ordering::Relaxed);
+                if unfinished.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    let _ = tx.send(ArtistLoad::Finished {
+                        failed: failed_total.load(Ordering::Relaxed),
+                    });
                 }
             });
+        }
+        if workers == 0 {
+            // no albums, so no worker will ever report; the protocol
+            // still owes one `Finished`.
+            let _ = tx.send(ArtistLoad::Finished { failed: 0 });
         }
         // navidrome proxies the bio from last.fm, which is slow enough
         // on its own to be worth taking off the open path; it rides the
@@ -3073,6 +3106,7 @@ mod tests {
                     }
                 }
                 ArtistLoad::Bio(b) => bio = b,
+                ArtistLoad::Finished { .. } => {}
             }
         }
         (slots.into_iter().flatten().collect(), bio)
@@ -3159,6 +3193,7 @@ mod tests {
                     streamed[index] = Some(tracks);
                 }
                 ArtistLoad::Bio(b) => bio = b,
+                ArtistLoad::Finished { .. } => {}
             }
         }
         assert!(streamed.iter().all(|slot| slot.is_some()));

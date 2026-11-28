@@ -952,6 +952,18 @@ fn stream_artist(sender: &ReplySender, client: &Arc<Client>, id: &str, name: &st
                     tracks,
                 })
             }
+            // Every album failed: that is not an artist with no
+            // songs, it is a page the network ate, and silence would
+            // look like the former. One message, once; a partial
+            // failure stays silent (the missing albums' slots are
+            // simply never filled).
+            ArtistLoad::Finished { failed } => {
+                if let Some(message) = all_albums_failed(failed, albums.len(), name) {
+                    sender.send(Load::Failed(message));
+                    return;
+                }
+                true
+            }
         };
         // dropping `stream_rx` here is what stops the album fetches
         // still queued behind this one.
@@ -960,6 +972,15 @@ fn stream_artist(sender: &ReplySender, client: &Arc<Client>, id: &str, name: &st
         }
     }
     sender.send(Load::Done);
+}
+
+/// What `ArtistLoad::Finished` means for the open view: the words for
+/// a page whose *every* album fetch failed (one message, sent once,
+/// followed by closing the stream), or `None` when at least one landed
+/// or there was nothing to fetch, which is silence (the missing
+/// albums' slots are simply never filled).
+fn all_albums_failed(failed: usize, albums: usize, name: &str) -> Option<String> {
+    (failed == albums && albums > 0).then(|| format!("couldn't load any of {name}'s albums"))
 }
 
 fn song_id(item: &SearchItem) -> Option<&str> {
