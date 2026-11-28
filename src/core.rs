@@ -1544,7 +1544,13 @@ pub fn set_vid_for_item(player: &dyn Player, item: &SearchItem) {
 /// restarts from it) or just re-lays-out the session already running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionStart {
+    /// A new listening session: selecting a song to play unpauses,
+    /// because that is a request to hear it. `loadfile` leaves mpv's
+    /// `pause` property alone, so without this a song picked while
+    /// the previous one was paused started paused too.
     New,
+    /// The same session re-laid-out (back, undo, loop-all restart);
+    /// leave the transport state exactly as the user left it.
     Keep,
 }
 /// The only way mpv's playlist is ever replaced wholesale: `items[0]`
@@ -1577,6 +1583,13 @@ pub fn load_playlist(
     let (status, played, first_id) = try_play(player, first, cache);
     if !played {
         return (status, false);
+    }
+    // mpv keeps `pause` across `loadfile`, so a song picked while the
+    // previous one was paused would start silent. Selecting a song is
+    // a request to hear it; only a fresh session unpauses, while the
+    // `Keep` rewrites (back, undo, loop-all) preserve the transport.
+    if session == SessionStart::New {
+        let _ = player.set_pause(false);
     }
     // only what mpv actually took is stored, which is the whole point:
     // storing an item mpv refused puts every later index off by one.
@@ -8681,5 +8694,54 @@ mod fake_player_tests {
         assert_eq!(current_volume(&player), None);
         player.script_read("volume", 42.0);
         assert_eq!(current_volume(&player), Some(42.0));
+    }
+
+    /// Selecting a song while the current one is paused has to start
+    /// the new one. `loadfile` leaves mpv's `pause` property untouched,
+    /// so a fresh session used to inherit the old pause and play
+    /// silently until space was pressed.
+    #[test]
+    fn a_new_session_unpauses_the_player() {
+        let player = FakePlayer::new();
+        let cache = Arc::new(Mutex::new(CacheIndex::default()));
+        let mut queue = PlayQueue::default();
+        let (status, played) = load_playlist(
+            &player,
+            &cache,
+            &mut queue,
+            vec![SearchItem::Silence { secs: 1 }],
+            SessionStart::New,
+        );
+        assert!(played, "{status}");
+        assert!(
+            player.calls().iter().any(|call| call == "set_pause(false)"),
+            "picking a song has to unpause: {:?}",
+            player.calls()
+        );
+    }
+
+    /// The rewrites that are the *same* session (back, undo, loop-all
+    /// restart) have to leave a user's pause alone.
+    #[test]
+    fn keeping_a_session_leaves_the_pause_alone() {
+        let player = FakePlayer::new();
+        let cache = Arc::new(Mutex::new(CacheIndex::default()));
+        let mut queue = PlayQueue::default();
+        let (status, played) = load_playlist(
+            &player,
+            &cache,
+            &mut queue,
+            vec![SearchItem::Silence { secs: 1 }],
+            SessionStart::Keep,
+        );
+        assert!(played, "{status}");
+        assert!(
+            !player
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("set_pause")),
+            "a kept session must not touch the transport: {:?}",
+            player.calls()
+        );
     }
 }
