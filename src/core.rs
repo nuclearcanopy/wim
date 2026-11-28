@@ -967,6 +967,45 @@ pub fn artist_tracks(
     }
     Ok((tracks, albums))
 }
+
+/// One configured followed artist's whole discography on one server,
+/// for `config::Config::auto_download_artists`. Network I/O: run it on
+/// a worker thread and take the songs back over a channel (the shape
+/// `catalog` already uses), never on the input path.
+///
+/// Matched by exact case-insensitive name ("Bladee" finds "bladee" but
+/// not "Bladee & Whitearmor"): `search3(name)` first since that is one
+/// request, falling back to the full `all_artists()` list for names
+/// search3 ranks out of its small result window. The songs come from
+/// `artist_tracks`, the one place that already fetches every album and
+/// gets compilations right. `Ok` with an empty list means the server
+/// simply has no such artist; what (if anything) to say about that is
+/// the caller's toast policy, not this function's.
+pub fn resolve_followed_artist(
+    client: &Arc<subsonic::Client>,
+    name: &str,
+) -> Result<Vec<SearchItem>, String> {
+    let want = name.to_lowercase();
+    let found = client
+        .search3(name)
+        .map_err(|e| format!("couldn't search for {name}: {e}"))?
+        .artists
+        .into_iter()
+        .find(|artist| artist.name.to_lowercase() == want)
+        .or_else(|| {
+            client
+                .all_artists()
+                .ok()?
+                .into_iter()
+                .find(|artist| artist.name.to_lowercase() == want)
+        });
+    let Some(artist) = found else {
+        return Ok(Vec::new());
+    };
+    let (tracks, _albums) = artist_tracks(client, &artist.id, &artist.name)
+        .map_err(|e| format!("couldn't load {name}'s discography: {e}"))?;
+    Ok(tracks)
+}
 /// Local files flip the persisted favorites set; remote songs call
 /// navidrome's own star/unstar so it stays in sync with any other
 /// subsonic client hitting the same server. Returns the new state.
