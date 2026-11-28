@@ -23,18 +23,20 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui_image::StatefulImage;
 
 use wim::catalog::{
-    edit_servers, merge_catalog_into_app, spawn_background_sync, BackgroundSyncResult,
+    apply_sync_result, edit_servers, merge_catalog_into_app, spawn_background_sync,
+    sync_still_starting, BackgroundSyncResult, SyncStatus,
 };
 use wim::core::{
-    append_resolved, apply_eq_row, apply_op, browse_session, dispatch_action, download_resolved,
-    download_tracks, drained, drive, eq_preset_names, fire_scrobble, fire_subtitle_fetch,
-    front_resolved, go_to_previous, load_playlist, lyrics_path, lyrics_query, lyrics_remote,
-    note_playback_started, notify_query_changed, op_done, op_fail, op_note, open_starred,
-    playing_duration, print_listing, save_playback_state, set_vid_for_item, shellsong_focus,
-    spawn_background_search, start_session, start_tracking_playback, suggestion_starred_keys,
-    sweep_cache, toggle_star, track_started, BetweenTracks, CoreCtx, Dispatch, DownloadCtx,
-    Drained, Drive, Intent, RemoteSearchOutcome, RemoteSearchQuery, Report, Resolution,
-    ScrobbleState, SelectStep, SessionStart, StarFailed, Surface, TrackResolver,
+    append_resolved, apply_eq_row, apply_op, browse_session, client_for, dispatch_action,
+    download_resolved, download_tracks, drained, drive, eq_preset_names, fire_scrobble,
+    fire_subtitle_fetch, front_resolved, go_to_previous, load_playlist, lyrics_path, lyrics_query,
+    lyrics_remote, note_playback_started, notify_query_changed, op_done, op_fail, op_note,
+    open_starred, playing_duration, print_listing, resolve_followed_artist, save_playback_state,
+    set_vid_for_item, shellsong_focus, spawn_background_search, start_session,
+    start_tracking_playback, suggestion_starred_keys, sweep_cache, toggle_star, track_started,
+    BetweenTracks, CoreCtx, Dispatch, DownloadCtx, Drained, Drive, Intent, Pin,
+    RemoteSearchOutcome, RemoteSearchQuery, Report, Resolution, ScrobbleState, SelectStep,
+    SessionStart, StarFailed, Surface, TrackResolver,
 };
 use wim::download::DownloadEvent;
 use wim::enrich::{
@@ -90,17 +92,26 @@ use wim::Focus;
 /// profile's ALBUMS column) and any pointer activation of the same
 /// rows cannot drift apart; nothing here touches the network, the
 /// loader's workers do. A kind with nothing to browse is a no-op.
+///
+/// `last` remembers the item the open view was built from, which is
+/// what the recovery path needs to refresh the view after a server
+/// comes back (see the sync drain); cleared wherever the view is
+/// closed or replaced by one the loader did not open.
+#[allow(clippy::too_many_arguments)]
 fn open_browse(
     item: &SearchItem,
     loader: &mut browse::Loader,
     view: &mut Option<browse::BrowseView>,
+    last: &mut Option<SearchItem>,
     browse_art: &mut ProtocolCache,
     focus: &mut Focus,
     player_minimized: &mut bool,
+    fallback: browse::Fallback,
 ) {
-    let Some(opened) = loader.open(item) else {
+    let Some(opened) = loader.open(item, fallback) else {
         return;
     };
+    *last = Some(item.clone());
     show_listing(opened, view, browse_art, focus, player_minimized);
 }
 
@@ -130,6 +141,131 @@ fn focus_open_browse(focus: &mut Focus, player_minimized: &mut bool) {
     // keypress just to be able to scroll it read as "enter doesn't do
     // anything"; land with it already focused instead.
     *focus = Focus::Workspace;
+}
+
+/// The downloaded stand-ins an opened page falls back to when its
+/// server fetch fails (see `browse::Fallback`); split out so the
+/// several places that open a page cannot disagree on how they are
+/// built. The lock is taken for the build only.
+fn browse_fallback(
+    item: &SearchItem,
+    corpus: &search::Corpus,
+    cache: &Arc<Mutex<cache::CacheIndex>>,
+) -> browse::Fallback {
+    browse::Fallback::for_item(
+        item,
+        corpus,
+        &cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+/// Bookkeeping for `config::Config::auto_download_artists`, one entry
+/// per (artist, server): each pair is resolved exactly once per
+/// online period (a server seen failing forgets it, so coming back
+/// runs the whole list again), and an artist no configured server has
+/// is warned about exactly once. Pure state with no I/O so the rules
+/// below are testable; the main loop owns one and threads report in
+/// over `followed_rx`.
+#[derive(Default)]
+struct FollowedArtists {
+    /// (lowercased artist, server url) resolved since that server was
+    /// last seen failing.
+    resolved: HashSet<(String, String)>,
+    /// (lowercased artist, server url) pairs that came back with an
+    /// answer, whatever it contained.
+    answered: HashSet<(String, String)>,
+    /// lowercased artist names at least one server has.
+    found: HashSet<String>,
+    /// lowercased artist names the user has already been told about.
+    warned: HashSet<String>,
+}
+
+impl FollowedArtists {
+    /// Whether this (artist, server) pair still owes a resolution this
+    /// online period; claims it when so.
+    fn claim(&mut self, artist: &str, server: &str) -> bool {
+        self.resolved
+            .insert((artist.to_lowercase(), server.to_string()))
+    }
+
+    /// A server failed to answer: what it had is no longer known, and
+    /// the next period that reaches it must resolve its artists again.
+    /// Its answers are forgotten too, so the warn-once below only ever
+    /// counts servers of the period that is running now.
+    fn forget_server(&mut self, server: &str) {
+        self.resolved.retain(|(_, s)| s != server);
+        self.answered.retain(|(_, s)| s != server);
+    }
+
+    /// A resolution came back. Returns whether the user should be
+    /// told this artist is on no configured server: every server has
+    /// answered for it this period, none had it, and it has not been
+    /// said before.
+    fn note_answer(&mut self, artist: &str, server: &str, found: bool, servers: usize) -> bool {
+        let name = artist.to_lowercase();
+        self.answered.insert((name.clone(), server.to_string()));
+        if found {
+            self.found.insert(name.clone());
+        }
+        if self.found.contains(&name) || self.warned.contains(&name) {
+            return false;
+        }
+        let answered = self.answered.iter().filter(|(a, _)| *a == name).count();
+        if answered < servers {
+            return false;
+        }
+        self.warned.insert(name)
+    }
+}
+
+/// What a followed-artist worker reports back: the artist's name, the
+/// server url it asked, and its songs (or why it could not get them).
+type FollowedBatch = (String, String, Result<Vec<SearchItem>, String>);
+
+/// One background resolution per configured followed artist on the
+/// server that just answered (see `FollowedArtists` for the dedupe
+/// rules). The client is one already carrying that server's rows where
+/// there is one (`client_for`), so resolved songs join the same
+/// `Arc<Client>` their catalog rows hold; a client that cannot be
+/// built at all is owed to the user, one artist toast, not silently
+/// skipped.
+fn spawn_followed_resolutions(
+    url: &str,
+    cfg: &config::Config,
+    corpus: &search::Corpus,
+    followed: &mut FollowedArtists,
+    tx: &mpsc::Sender<FollowedBatch>,
+    notifications: &mut Notifications,
+) {
+    if cfg.auto_download_artists.is_empty() {
+        return;
+    }
+    let live = corpus.remote_clients();
+    for artist in &cfg.auto_download_artists {
+        if !followed.claim(artist, url) {
+            continue;
+        }
+        let Some(nav) = cfg.navidrome_servers.iter().find(|nav| nav.url == url) else {
+            continue;
+        };
+        match client_for(nav, &live) {
+            Ok(client) => {
+                let (name, url, tx) = (artist.clone(), url.to_string(), tx.clone());
+                // one thread per artist and server: a discography is
+                // dozens of round trips and none of them belong on the
+                // input path (or serialized behind another artist's).
+                std::thread::spawn(move || {
+                    let songs = resolve_followed_artist(&client, &name);
+                    let _ = tx.send((name, url, songs));
+                });
+            }
+            Err(why) => {
+                notifications.push(Severity::Alert, format!("{artist}: {why}"));
+            }
+        }
+    }
 }
 
 fn update_playlist_position(
@@ -198,6 +334,9 @@ fn mouse_kind(kind: MouseEventKind) -> hit::Kind {
 struct WimSurface<'a> {
     focus: &'a mut Focus,
     browse_view: &'a mut Option<browse::BrowseView>,
+    /// The item the open browse view was built from (see
+    /// `open_browse`); the recovery refresh needs it to reopen.
+    last_browse: &'a mut Option<SearchItem>,
     browse_loader: &'a mut browse::Loader,
     browse_art: &'a mut ProtocolCache,
     player_minimized: &'a mut bool,
@@ -288,18 +427,21 @@ impl Surface for WimSurface<'_> {
         }
     }
 
-    fn open_browse(&mut self, item: &SearchItem, _core: &mut CoreCtx) -> (Dispatch, Report) {
+    fn open_browse(&mut self, item: &SearchItem, core: &mut CoreCtx) -> (Dispatch, Report) {
         // the view itself (title, and "loading..." until the tracks
         // land) is the confirmation; no status line echo. nothing
         // here waits on the network: the loader answers at once and
         // fills the view in from `Loader::poll`.
+        let fallback = browse_fallback(item, &core.app.corpus, core.cache);
         open_browse(
             item,
             self.browse_loader,
             self.browse_view,
+            self.last_browse,
             self.browse_art,
             self.focus,
             self.player_minimized,
+            fallback,
         );
         op_done()
     }
@@ -311,6 +453,10 @@ impl Surface for WimSurface<'_> {
         tracks: Vec<SearchItem>,
         _core: &mut CoreCtx,
     ) -> (Dispatch, Report) {
+        // a prebuilt listing (the starred view) replaces whatever the
+        // loader opened, so the recovery refresh must not try to
+        // reopen the old item over it.
+        *self.last_browse = None;
         let opened = self.browse_loader.open_listing(title, subtitle, tracks);
         show_listing(
             opened,
@@ -963,14 +1109,34 @@ fn clean_paste(text: &str) -> String {
         .to_string()
 }
 
-fn empty_results_message(app: &app::App) -> String {
+/// The one line an empty results list shows instead of nothing. With
+/// servers configured and every one of them unreachable it names the
+/// failure and that wim keeps trying, rather than implying the user
+/// never configured anything (see `App::offline_servers`).
+fn empty_results_message(app: &app::App, servers: &[config::NavidromeConfig]) -> String {
     if app.corpus.is_empty() {
-        loading_message(
+        if let Some(loading) = loading_message(
             app.scanning_library,
             app.syncing_servers || app.loading_cached_catalog,
-        )
-        .unwrap_or("no library · n: add a server")
-        .to_string()
+        ) {
+            return loading.to_string();
+        }
+        let all_out = !servers.is_empty()
+            && servers.iter().all(|nav| {
+                app.offline_servers
+                    .contains(&wim::subsonic::normalize_url(&nav.url))
+            });
+        if all_out {
+            return if servers.len() == 1 {
+                format!(
+                    "can't reach {}: retrying",
+                    wim::subsonic::url_host(&servers[0].url)
+                )
+            } else {
+                "can't reach any configured server: retrying".to_string()
+            };
+        }
+        "no library · n: add a server".to_string()
     } else if app.loading_cached_catalog {
         "loading cached library...".to_string()
     } else if !app.query.is_empty() {
@@ -1017,7 +1183,7 @@ fn download_selected(
     );
     match resolver.request(item, Intent::Download) {
         Resolution::Ready(tracks) => {
-            let done = download_tracks(&tracks, dctx, notifications);
+            let done = download_tracks(&tracks, dctx, notifications, Pin::Evictable);
             if done.started == 0 {
                 notifications.push(Severity::Info, done.status);
             }
@@ -1205,6 +1371,19 @@ fn main() -> anyhow::Result<()> {
     // a toggle can't be clobbered by a fetch that was already in
     // flight when it happened.
     let mut remote_starred: HashSet<String> = HashSet::new();
+
+    // ids of downloads pinned against cache eviction (the followed
+    // artists' discographies, see `config::Config::auto_download_artists`
+    // and `CacheIndex::set_pinned`). The row painters show `↓` for
+    // these; a display mirror of the cache flag maintained where the
+    // pins are made (startup cache merge, followed batches), since the
+    // widgets hold no cache.
+    let mut pinned_ids: HashSet<String> = HashSet::new();
+
+    // which (artist, server) pairs the followed-artist downloads have
+    // already been resolved for this online period; see
+    // `FollowedArtists`.
+    let mut followed = FollowedArtists::default();
 
     // mpv's playlist as an index -> `SearchItem` map; the one queue
     // there is, and what every "what's playing" read resolves through.
@@ -1435,12 +1614,17 @@ fn main() -> anyhow::Result<()> {
     // fills `browse_view` in from its worker threads, so opening one
     // costs no frames; drained once a pass below.
     let mut browse_loader = browse::Loader::default();
+    // the item the open browse view was built from, stashed by
+    // `open_browse` and cleared wherever the view is closed or
+    // replaced by one the loader did not open; the recovery refresh
+    // (offline -> online in the sync drain) reopens it.
+    let mut last_browse: Option<SearchItem> = None;
 
-    // tracks the last known reachability per server url, so the
+    // tracks the last known sync outcome per server url, so the
     // background sync below only notifies on an actual transition
-    // (going offline, coming back), not every single retry while a
-    // server stays down.
-    let mut server_reachable: HashMap<String, bool> = HashMap::new();
+    // (going offline, coming back) and never repeats identical
+    // failure text; see `catalog::apply_sync_result`.
+    let mut server_reachable: HashMap<String, SyncStatus> = HashMap::new();
     // every configured server is connected by the background sync
     // thread, never here: a round-trip per server before the first
     // frame meant a stalled server could hold the whole ui at a black
@@ -1458,6 +1642,12 @@ fn main() -> anyhow::Result<()> {
     let (sync_tx, sync_rx) = mpsc::channel::<BackgroundSyncResult>();
     let (servers_tx, servers_rx) = mpsc::channel::<Vec<config::NavidromeConfig>>();
     spawn_background_sync(cfg.navidrome_servers.clone(), sync_tx, servers_rx);
+
+    // followed artists' discographies resolved off-thread (one worker
+    // per artist and server, see `resolve_followed_artist`), reported
+    // back here to be indexed and downloaded; polled every frame same
+    // as `sync_rx`.
+    let (followed_tx, followed_rx) = mpsc::channel::<FollowedBatch>();
 
     // subtitles found by `fire_subtitle_fetch`'s thread, loaded into
     // mpv here (it owns the handle); polled every frame same as
@@ -1869,6 +2059,7 @@ fn main() -> anyhow::Result<()> {
                 WimSurface {
                     focus: &mut focus,
                     browse_view: &mut browse_view,
+                    last_browse: &mut last_browse,
                     browse_loader: &mut browse_loader,
                     browse_art: &mut browse_art,
                     player_minimized: &mut player_minimized,
@@ -2442,9 +2633,10 @@ fn main() -> anyhow::Result<()> {
                 ResultsList {
                     items: &result_rows(&app),
                     selected: app.selected(),
-                    empty_message: &empty_results_message(&app),
+                    empty_message: &empty_results_message(&app, &cfg.navidrome_servers),
                     favorites: &favorites,
                     remote_starred: &remote_starred,
+                    pinned: &pinned_ids,
                     focused: focus == Focus::Sidebar,
                     elapsed: frame_elapsed,
                 },
@@ -2628,6 +2820,7 @@ fn main() -> anyhow::Result<()> {
                         view: bv,
                         favorites: &favorites,
                         remote_starred: &remote_starred,
+                        pinned: &pinned_ids,
                         art_mode,
                         withhold_ascii,
                         cell_aspect: aspect,
@@ -3058,6 +3251,19 @@ fn main() -> anyhow::Result<()> {
         match startup_cache.as_ref().map(|rx| rx.try_recv()) {
             Some(Ok(index)) => {
                 startup_cache = None;
+                // every downloaded track is an ordinary corpus song
+                // from here on: searchable, listed on its artist's and
+                // album's pages, and playable from disk with the
+                // server unreachable (there is no separate downloads
+                // view). See `search::merge_downloaded_songs`.
+                let merged =
+                    search::merge_downloaded_songs(&mut app.corpus, &index, &cfg.navidrome_servers);
+                // and the pins those tracks carry are what the row
+                // painters mark.
+                pinned_ids.extend(index.pinned_ids().map(str::to_string));
+                if merged > 0 {
+                    app.resync_results();
+                }
                 *cache_index
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = index;
@@ -3386,7 +3592,10 @@ fn main() -> anyhow::Result<()> {
                 app.corpus
                     .merge_cached_batch(cached, search::CACHED_ROWS_PER_FRAME, |client| {
                         cfg.navidrome_servers.iter().any(|nav| {
-                            client.matches(nav) && server_reachable.get(&nav.url) != Some(&true)
+                            client.matches(nav)
+                                && !server_reachable
+                                    .get(&nav.url)
+                                    .is_some_and(|status| status.ok)
                         })
                     });
             if added > 0 {
@@ -3434,35 +3643,152 @@ fn main() -> anyhow::Result<()> {
         }
 
         // drain whatever the background sync thread finished since the
-        // last frame; only notify on an actual offline/online
-        // transition, not every retry while a server stays down.
+        // last frame; `apply_sync_result` decides what is worth saying
+        // (one note per transition, never a repeat of the same
+        // failure), and an offline -> online transition runs the
+        // recovery hooks below.
         while let Ok(sr) = sync_rx.try_recv() {
+            let mut notes = Vec::new();
+            let ok = sr.result.is_ok();
+            let recovered = apply_sync_result(
+                &mut server_reachable,
+                &mut app.offline_servers,
+                &sr.url,
+                ok,
+                match &sr.result {
+                    Ok(_) => None,
+                    Err(message) => Some(message.as_str()),
+                },
+                &mut notes,
+            );
             // reported either way: a server that answered with an
             // error has still answered, so nothing is left "connecting"
-            // forever.
-            app.syncing_servers = false;
-            match sr.result {
-                Ok((catalog, starred)) => {
-                    if let Some(why) = merge_catalog_into_app(&mut app, catalog) {
-                        notifications.push(Severity::Alert, why);
-                    }
-                    remote_starred.extend(starred);
-                    // a freshly indexed server brings artists and
-                    // albums the last enrichment probe never saw.
-                    warmup.poke();
-                    if server_reachable.insert(sr.url.clone(), true) == Some(false) {
-                        notifications.push(Severity::Info, format!("{} is back online", sr.url));
+            // forever; only a server nothing has been heard from at all
+            // keeps the message up.
+            if ok || !sync_still_starting(&server_reachable, &cfg.navidrome_servers) {
+                app.syncing_servers = false;
+            }
+            if let Ok((catalog, starred)) = sr.result {
+                if let Some(why) = merge_catalog_into_app(&mut app, catalog) {
+                    notifications.push(Severity::Alert, why);
+                }
+                remote_starred.extend(starred);
+                // a freshly indexed server brings artists and
+                // albums the last enrichment probe never saw.
+                warmup.poke();
+                // and it is up: whatever configured artists it lists,
+                // fetch their songs. After a failure this re-resolves
+                // every one of them for this server (the failure forgot
+                // them below).
+                spawn_followed_resolutions(
+                    &sr.url,
+                    &cfg,
+                    &app.corpus,
+                    &mut followed,
+                    &followed_tx,
+                    &mut notifications,
+                );
+            } else {
+                // a server that failed is unknown again: what it lists
+                // is not settled, so its followed artists must be
+                // resolved afresh whenever it comes back.
+                followed.forget_server(&sr.url);
+            }
+            for (severity, text) in notes {
+                notifications.push(severity, text);
+            }
+            if recovered {
+                // the outage may have outlived the nav cache ttl (and
+                // the sync's fingerprint invalidation only fires on
+                // catalog-visible changes), so what this server's
+                // caches hold may predate the outage.
+                let back = wim::subsonic::normalize_url(&sr.url);
+                for client in app.corpus.remote_clients() {
+                    if client.base_url() == back {
+                        client.drop_nav_cache();
                     }
                 }
-                Err(msg) => match server_reachable.insert(sr.url.clone(), false) {
-                    // a server that's been unreachable since launch was
-                    // never online to go offline from; failing the
-                    // first connect is its own (never silent) message.
-                    None => notifications.push(Severity::Error, format!("{}: {msg}", sr.url)),
-                    Some(true) => notifications
-                        .push(Severity::Alert, format!("{} went offline: {msg}", sr.url)),
-                    Some(false) => {}
-                },
+                // an open browse view is showing pre-outage answers:
+                // reopen it once, through the loader (whose generation
+                // bump drops whatever the stale open still had in
+                // flight). Never while the user is filtering it (do
+                // not yank a typing user), and never focus it:
+                // recovery must not steal what the user is doing.
+                let refresh = last_browse
+                    .as_ref()
+                    .filter(|item| {
+                        browse_view.as_ref().is_some_and(|bv| !bv.filtering)
+                            && item.client().is_some_and(|c| c.base_url() == back.as_str())
+                    })
+                    .cloned();
+                if let Some(item) = refresh {
+                    let fallback = browse_fallback(&item, &app.corpus, &cache_index);
+                    if let Some(opened) = browse_loader.open(&item, fallback) {
+                        browse_art.clear();
+                        browse_view = Some(opened);
+                    }
+                }
+                // a query typed while the server was out never reached
+                // it; send it again now that the offline gate in
+                // `notify_query_changed` has just lifted.
+                if !app.query.trim().is_empty() {
+                    notify_query_changed(&app, &remote_search_tx);
+                }
+            }
+        }
+
+        // a followed artist's discography resolved off thread (one
+        // worker per artist and server): index the songs, so search
+        // and the artist/album pages list them like any others, then
+        // download them pinned against cache eviction. No separate
+        // downloads view; they are just songs that happen to be on
+        // disk. One info toast per batch with something to fetch.
+        while let Ok((artist, url, result)) = followed_rx.try_recv() {
+            match result {
+                Ok(songs) => {
+                    let found = !songs.is_empty();
+                    if followed.note_answer(&artist, &url, found, cfg.navidrome_servers.len()) {
+                        notifications.push(
+                            Severity::Info,
+                            format!("no configured server lists an artist named {artist}"),
+                        );
+                    }
+                    // the pins those songs will carry; the rows are
+                    // marked from here on (the cache holds the durable
+                    // flag, see `CacheIndex::set_pinned`).
+                    pinned_ids.extend(songs.iter().filter_map(|song| match song {
+                        SearchItem::Song { id, .. } => Some(id.clone()),
+                        _ => None,
+                    }));
+                    let added = songs
+                        .iter()
+                        .filter(|song| app.corpus.add_song((*song).clone()))
+                        .count();
+                    if added > 0 {
+                        app.resync_results();
+                    }
+                    let mut dctx = DownloadCtx {
+                        cache: &cache_index,
+                        download_tx: &download_tx,
+                        downloading: &mut downloading,
+                        day_threshold: cfg.cache_days_threshold,
+                        offline_download_bitrate_kbps: cfg
+                            .effective_offline_download_bitrate_kbps(),
+                        offline_download_format: &cfg.offline_download_format,
+                        offline_cache_max_bytes: cfg.offline_cache_max_bytes,
+                        persist: cache::CacheIndex::save,
+                    };
+                    let done = download_tracks(&songs, &mut dctx, &mut notifications, Pin::Pinned);
+                    if done.started > 0 {
+                        notifications.push(
+                            Severity::Info,
+                            format!("following {artist}: downloading {} track(s)", done.started),
+                        );
+                    }
+                }
+                Err(why) => {
+                    notifications.push(Severity::Error, format!("{artist} on {url}: {why}"));
+                }
             }
         }
 
@@ -6723,6 +7049,7 @@ fn main() -> anyhow::Result<()> {
                     // whatever was still fetching for it must not
                     // reopen it when it answers.
                     browse_loader.invalidate();
+                    last_browse = None;
                     continue;
                 }
 
@@ -6879,13 +7206,16 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
                 if let Some(album) = open_album {
+                    let fallback = browse_fallback(&album, &app.corpus, &cache_index);
                     open_browse(
                         &album,
                         &mut browse_loader,
                         &mut browse_view,
+                        &mut last_browse,
                         &mut browse_art,
                         &mut focus,
                         &mut player_minimized,
+                        fallback,
                     );
                     continue;
                 }
@@ -8396,5 +8726,88 @@ mod connectivity_report_tests {
         );
         assert!(nm.message.is_empty());
         assert_eq!(notifications.history().count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod followed_artists_tests {
+    use super::*;
+
+    /// The same artist is resolved once per server per online period,
+    /// and matching is case-insensitive so `Bladee` and `bladee` in the
+    /// config (or in the drain) do not double up.
+    #[test]
+    fn a_pair_resolves_once_whatever_the_case() {
+        let mut f = FollowedArtists::default();
+        assert!(f.claim("Bladee", "https://a"));
+        assert!(!f.claim("bladee", "https://a"));
+        assert!(!f.claim("BLADEE", "https://a"));
+        // but the same artist on another server is its own resolution
+        assert!(f.claim("Bladee", "https://b"));
+    }
+
+    /// A server that failed is unknown again: its pairs must resolve
+    /// afresh whenever it comes back, and its answers no longer count
+    /// towards the warn-once below.
+    #[test]
+    fn a_failed_server_resolves_again_when_it_returns() {
+        let mut f = FollowedArtists::default();
+        assert!(f.claim("Bladee", "https://a"));
+        assert!(f.claim("Ecco2k", "https://b"));
+        f.forget_server("https://a");
+        assert!(f.claim("Bladee", "https://a"), "not claimable again");
+        assert!(
+            !f.claim("Ecco2k", "https://b"),
+            "the other server forgot too"
+        );
+    }
+
+    /// The "no configured server lists this artist" warning waits until
+    /// every configured server has answered and none had the artist,
+    /// and is said exactly once.
+    #[test]
+    fn the_missing_artist_warning_waits_for_every_server_and_says_it_once() {
+        let mut f = FollowedArtists::default();
+        assert!(
+            !f.note_answer("Bladee", "https://a", false, 2),
+            "one server left"
+        );
+        assert!(
+            f.note_answer("Bladee", "https://b", false, 2),
+            "all answered, none had it"
+        );
+        assert!(
+            !f.note_answer("Bladee", "https://b", false, 2),
+            "said twice"
+        );
+    }
+
+    /// A server that has the artist silences the warning however many
+    /// others missed it.
+    #[test]
+    fn one_server_listing_the_artist_silences_the_warning() {
+        let mut f = FollowedArtists::default();
+        assert!(!f.note_answer("Bladee", "https://a", true, 2));
+        assert!(!f.note_answer("Bladee", "https://b", false, 2));
+    }
+
+    /// And a retry after a failure gets a fresh warning decision, but
+    /// never a second warning for the same artist.
+    #[test]
+    fn a_retry_after_a_failure_never_warns_twice() {
+        let mut f = FollowedArtists::default();
+        assert!(
+            f.note_answer("Bladee", "https://a", false, 1),
+            "the first round warns"
+        );
+        f.forget_server("https://a");
+        assert!(
+            !f.note_answer("Bladee", "https://a", false, 1),
+            "warned again"
+        );
+        assert!(
+            f.note_answer("Ecco2k", "https://a", false, 1),
+            "the retry still makes fresh decisions"
+        );
     }
 }

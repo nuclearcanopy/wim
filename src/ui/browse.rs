@@ -24,6 +24,11 @@ pub struct BrowseListView<'a> {
     pub view: &'a BrowseView,
     pub favorites: &'a Favorites,
     pub remote_starred: &'a HashSet<String>,
+    /// Downloaded tracks pinned against cache eviction (a followed
+    /// artist's discography); the track rows marked `↓`, the same
+    /// marker the results list uses. Set by the host, see
+    /// `ui::results_list::ResultsList::pinned`.
+    pub pinned: &'a HashSet<String>,
     /// In a `Full*` mode the art panel is left to main.rs, which
     /// overlays a `ratatui-image` stateful widget on the exact same
     /// rect `browse::layout` gives this widget; this just skips drawing
@@ -293,6 +298,15 @@ fn is_starred(track: &SearchItem, favorites: &Favorites, remote_starred: &HashSe
     }
 }
 
+/// Only remote songs are ever downloaded, so only they can be pinned;
+/// same display-only mirror shape as `is_starred` above.
+fn is_pinned(track: &SearchItem, pinned: &HashSet<String>) -> bool {
+    match track {
+        SearchItem::Song { id, .. } => pinned.contains(id),
+        _ => false,
+    }
+}
+
 impl Widget for BrowseListView<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let subtitle = match (self.view.subtitle.is_empty(), self.view.year) {
@@ -396,6 +410,7 @@ impl Widget for BrowseListView<'_> {
             self.view.show_track_artist,
             self.favorites,
             self.remote_starred,
+            self.pinned,
         );
     }
 }
@@ -461,6 +476,7 @@ impl BrowseListView<'_> {
             self.view.show_track_artist,
             self.favorites,
             self.remote_starred,
+            self.pinned,
         );
     }
 }
@@ -658,6 +674,7 @@ fn draw_track_list(
     show_artist: bool,
     favorites: &Favorites,
     remote_starred: &HashSet<String>,
+    pinned: &HashSet<String>,
 ) {
     // same clamp-to-selection scroll as ResultsList: a long album
     // shouldn't be unreachable past the bottom of the pane.
@@ -696,6 +713,7 @@ fn draw_track_list(
             is_selected,
             show_artist,
             is_starred(track, favorites, remote_starred),
+            is_pinned(track, pinned),
             gutter,
         );
         draw_fitted(
@@ -738,6 +756,8 @@ fn digits(n: usize) -> usize {
 /// `>  7. * a title · an artist` for one track row, written into `out`
 /// rather than returned, same reason as `write_album_text`: the label
 /// used to be a `String` of its own on top of the row's `format!`.
+/// A pinned download (`pinned`) leads with `↓`, before the star.
+#[allow(clippy::too_many_arguments)]
 fn write_track_text(
     out: &mut String,
     track: &SearchItem,
@@ -745,6 +765,7 @@ fn write_track_text(
     selected: bool,
     show_artist: bool,
     starred: bool,
+    pinned: bool,
     gutter: usize,
 ) {
     use std::fmt::Write;
@@ -758,6 +779,9 @@ fn write_track_text(
     }
     // writing into a `String` cannot fail.
     let _ = write!(out, "{number}. ");
+    if pinned {
+        out.push_str("↓ ");
+    }
     if starred {
         out.push_str("* ");
     }
@@ -865,6 +889,7 @@ mod frame_budget {
             view,
             favorites: &Favorites::default(),
             remote_starred: &HashSet::new(),
+            pinned: &HashSet::new(),
             art_mode: ArtMode::Off,
             withhold_ascii: false,
             cell_aspect: 2.0,
@@ -974,14 +999,14 @@ mod frame_budget {
         for (case, show_artist) in [("title only", false), ("title and artist", true)] {
             let mut reused = || {
                 for (i, t) in view.tracks.iter().enumerate() {
-                    write_track_text(&mut text, t, i, i == 0, show_artist, false, 2);
+                    write_track_text(&mut text, t, i, i == 0, show_artist, false, false, 2);
                     truncate_into(&mut fitted, &text, PANE.width as usize);
                     std::hint::black_box(&fitted);
                 }
             };
             let mut formatted = || {
                 for (i, t) in view.tracks.iter().enumerate() {
-                    let line = eager_track_text(t, i, i == 0, show_artist, false, 2);
+                    let line = eager_track_text(t, i, i == 0, show_artist, false, false, 2);
                     std::hint::black_box(crate::ui::textfit::truncate_with_ellipsis(
                         &line,
                         PANE.width as usize,
@@ -1075,6 +1100,7 @@ mod tests {
             view,
             favorites: &Favorites::default(),
             remote_starred: &HashSet::new(),
+            pinned: &HashSet::new(),
             art_mode: ArtMode::Off,
             withhold_ascii: false,
             cell_aspect: 2.0,
@@ -1225,10 +1251,12 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let favorites = Favorites::default();
         let remote_starred = HashSet::new();
+        let pinned = HashSet::new();
         BrowseListView {
             view,
             favorites: &favorites,
             remote_starred: &remote_starred,
+            pinned: &pinned,
             art_mode: ArtMode::Off,
             withhold_ascii: false,
             cell_aspect: 2.0,
@@ -1296,6 +1324,7 @@ mod tests {
         selected: bool,
         show_artist: bool,
         starred: bool,
+        pinned: bool,
         gutter: usize,
     ) -> String {
         let marker = if selected { "> " } else { "  " };
@@ -1304,9 +1333,10 @@ mod tests {
             SearchItem::Song { title, .. } => title.clone(),
             _ => String::new(),
         };
+        let pin = if pinned { "↓ " } else { "" };
         let star = if starred { "* " } else { "" };
         format!(
-            "{marker}{:>gutter$}. {star}{label}",
+            "{marker}{:>gutter$}. {pin}{star}{label}",
             idx + 1,
             gutter = gutter
         )
@@ -1363,26 +1393,35 @@ mod tests {
                 for selected in [false, true] {
                     for show_artist in [false, true] {
                         for starred in [false, true] {
-                            // the same buffer across every case, so a
-                            // missing `clear` shows up as the previous
-                            // row's text still being in front.
-                            for gutter in [1usize, 2, 3, 4] {
-                                write_track_text(
-                                    &mut out,
-                                    item,
-                                    idx,
-                                    selected,
-                                    show_artist,
-                                    starred,
-                                    gutter,
-                                );
-                                assert_eq!(
-                                    out,
-                                    eager_track_text(
-                                        item, idx, selected, show_artist, starred, gutter
-                                    ),
-                                    "{item:?} idx {idx} gutter {gutter} selected {selected} artist {show_artist} starred {starred}"
-                                );
+                            for pinned in [false, true] {
+                                // the same buffer across every case, so a
+                                // missing `clear` shows up as the previous
+                                // row's text still being in front.
+                                for gutter in [1usize, 2, 3, 4] {
+                                    write_track_text(
+                                        &mut out,
+                                        item,
+                                        idx,
+                                        selected,
+                                        show_artist,
+                                        starred,
+                                        pinned,
+                                        gutter,
+                                    );
+                                    assert_eq!(
+                                        out,
+                                        eager_track_text(
+                                            item,
+                                            idx,
+                                            selected,
+                                            show_artist,
+                                            starred,
+                                            pinned,
+                                            gutter
+                                        ),
+                                        "{item:?} idx {idx} gutter {gutter} selected {selected} artist {show_artist} starred {starred} pinned {pinned}"
+                                    );
+                                }
                             }
                         }
                     }
@@ -1755,6 +1794,7 @@ mod scroll_feedback_tests {
             view,
             favorites: &Favorites::default(),
             remote_starred: &HashSet::new(),
+            pinned: &HashSet::new(),
             art_mode: ArtMode::Off,
             withhold_ascii: false,
             cell_aspect: 2.0,
@@ -1943,6 +1983,7 @@ mod scroll_feedback_tests {
                     view: &view,
                     favorites: &Favorites::default(),
                     remote_starred: &HashSet::new(),
+                    pinned: &HashSet::new(),
                     art_mode: ArtMode::Off,
                     withhold_ascii: false,
                     cell_aspect: 2.0,
@@ -1988,6 +2029,7 @@ mod column_alignment_tests {
             view: &view,
             favorites: &Favorites::default(),
             remote_starred: &HashSet::new(),
+            pinned: &HashSet::new(),
             art_mode: ArtMode::Off,
             withhold_ascii: false,
             cell_aspect: 2.0,
@@ -2045,6 +2087,7 @@ mod column_alignment_tests {
                 view: &view,
                 favorites: &Favorites::default(),
                 remote_starred: &HashSet::new(),
+                pinned: &HashSet::new(),
                 art_mode: ArtMode::Off,
                 withhold_ascii: false,
                 cell_aspect: 2.0,
@@ -2112,6 +2155,7 @@ mod eyeball {
             view,
             favorites: &Favorites::default(),
             remote_starred: &HashSet::new(),
+            pinned: &HashSet::new(),
             art_mode: ArtMode::Off,
             withhold_ascii: false,
             cell_aspect: 2.0,

@@ -16,7 +16,8 @@ use std::thread;
 
 use ratatui::layout::Rect;
 
-use crate::search::SearchItem;
+use crate::cache::CacheIndex;
+use crate::search::{Corpus, SearchItem};
 use crate::subsonic::{ArtistLoad, Client};
 use crate::ui::raster::Tone;
 use crate::ui::textfit;
@@ -594,6 +595,53 @@ pub struct Polled {
     pub errors: Vec<String>,
 }
 
+/// What an opened page falls back to when its server fetch fails or
+/// answers with nothing (the server being unreachable is the common
+/// case): the songs the corpus already holds for that artist or album,
+/// so opening a page offline is not a dead end. Only downloaded songs
+/// count: a row that would need the network to play is exactly the
+/// dead end this exists to avoid. Built at `open` time from the
+/// caller's corpus and cache (`for_item`) and spent by `Loader::apply`.
+#[derive(Debug, Default, Clone)]
+pub struct Fallback {
+    /// Artist pages only: what the ALBUMS column lists.
+    pub albums: Vec<SearchItem>,
+    pub tracks: Vec<SearchItem>,
+}
+
+impl Fallback {
+    /// The cached stand-ins for one page, matched on names exactly
+    /// (the same match the live pages apply to what the server sent;
+    /// see `Corpus::songs_of_artist`/`songs_of_album`), so the offline
+    /// list is the live list. A song is only a stand-in while its file
+    /// is really on disk (`CacheIndex::cached_path`).
+    pub fn for_item(item: &SearchItem, corpus: &Corpus, index: &CacheIndex) -> Self {
+        let downloaded = |song: &SearchItem| match song {
+            SearchItem::Song { id, .. } => index.cached_path(id).is_some(),
+            _ => false,
+        };
+        match item {
+            SearchItem::Album { name, artist, .. } => Fallback {
+                tracks: corpus
+                    .songs_of_album(artist, name)
+                    .into_iter()
+                    .filter(downloaded)
+                    .collect(),
+                ..Fallback::default()
+            },
+            SearchItem::Artist { name, .. } => Fallback {
+                albums: corpus.albums_of_artist(name),
+                tracks: corpus
+                    .songs_of_artist(name)
+                    .into_iter()
+                    .filter(downloaded)
+                    .collect(),
+            },
+            _ => Fallback::default(),
+        }
+    }
+}
+
 /// Opens browse views without blocking the main thread. `open` returns
 /// the view to show immediately (title and subtitle are already in the
 /// `SearchItem`) and the network happens on worker threads that report
@@ -609,6 +657,11 @@ pub struct Loader {
     /// answers (out of order). `tracks` is rebuilt from this in album
     /// order, so the list stays chronological however the fetches race.
     pending: Vec<Option<Vec<SearchItem>>>,
+    /// This open's cached fallback (see `Fallback`), spent the first
+    /// time the fetch fails or answers with nothing. Cleared by
+    /// `invalidate`, so one page's stand-ins can never leak into the
+    /// next page (or into a view the loader did not open).
+    fallback: Option<Fallback>,
 }
 
 impl Default for Loader {
@@ -619,6 +672,7 @@ impl Default for Loader {
             rx,
             current: Arc::new(AtomicU64::new(0)),
             pending: Vec::new(),
+            fallback: None,
         }
     }
 }
@@ -626,9 +680,11 @@ impl Default for Loader {
 impl Loader {
     /// The view to show right now for `item`, with its fetches already
     /// running; `None` for anything that isn't an album, playlist or
-    /// artist (those are one track, nothing to browse).
-    pub fn open(&mut self, item: &SearchItem) -> Option<BrowseView> {
+    /// artist (those are one track, nothing to browse). `fallback` is
+    /// what a failed or empty fetch falls back to (see `Fallback`).
+    pub fn open(&mut self, item: &SearchItem, fallback: Fallback) -> Option<BrowseView> {
         let view = self.begin(item)?;
+        self.fallback = Some(fallback);
         self.fetch(item);
         Some(view)
     }
@@ -641,6 +697,7 @@ impl Loader {
     pub fn invalidate(&mut self) {
         self.current.fetch_add(1, Ordering::SeqCst);
         self.pending.clear();
+        self.fallback = None;
     }
 
     /// Takes delivery of whatever finished since the last call and
@@ -709,14 +766,35 @@ impl Loader {
             }
             Load::Done => {
                 view.loading = false;
+                self.apply_fallback(view);
                 if view.is_artist {
                     view.subtitle = song_count(view.tracks.len());
                 }
             }
             Load::Failed(msg) => {
                 view.loading = false;
+                self.apply_fallback(view);
+                if view.is_artist {
+                    view.subtitle = song_count(view.tracks.len());
+                }
                 polled.errors.push(msg);
             }
+        }
+    }
+
+    /// Spends the open's fallback: the downloaded songs of the page's
+    /// artist or album, shown when the server fetch failed outright or
+    /// answered with nothing. Only fills what is still empty, so what
+    /// the server did send stands, and it is spent once (`take`), so a
+    /// later reply for the same open cannot resurrect it into a view
+    /// that has moved on.
+    fn apply_fallback(&mut self, view: &mut BrowseView) {
+        let fallback = self.fallback.take().unwrap_or_default();
+        if view.tracks.is_empty() && !fallback.tracks.is_empty() {
+            view.set_tracks(fallback.tracks);
+        }
+        if view.is_artist && view.albums.is_empty() {
+            view.albums = fallback.albums;
         }
     }
 
@@ -1819,5 +1897,267 @@ pub(crate) mod tests {
             "the album's late tracks must not land here"
         );
         assert_eq!(view.tracks[0].primary_name(), "a");
+    }
+
+    /// The artist page's total-failure case: every album fetch failed,
+    /// which is not an artist with no songs, so it is worth exactly one
+    /// message (the caller closes the stream after sending it). The
+    /// wording names the artist, since the empty page alone cannot.
+    #[test]
+    fn an_artist_whose_albums_all_failed_is_reported_once() {
+        assert_eq!(
+            all_albums_failed(3, 3, "Bladee").as_deref(),
+            Some("couldn't load any of Bladee's albums")
+        );
+    }
+
+    /// One unreadable album is not worth a toast, and an artist with
+    /// no albums is not a failure at all: those say nothing.
+    #[test]
+    fn a_partly_failed_artist_page_stays_silent() {
+        assert_eq!(all_albums_failed(1, 3, "Bladee"), None);
+        assert_eq!(all_albums_failed(0, 3, "Bladee"), None);
+        assert_eq!(
+            all_albums_failed(0, 0, "Bladee"),
+            None,
+            "nothing to fetch is not a failure"
+        );
+    }
+
+    // ------------------------------------------------ offline fallback
+
+    fn song(id: &str, title: &str, artist: &str, album: &str) -> SearchItem {
+        SearchItem::Song {
+            id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            client: test_client(),
+        }
+    }
+
+    fn album_item(name: &str, artist: &str) -> SearchItem {
+        SearchItem::Album {
+            id: format!("al-{name}"),
+            name: name.into(),
+            artist: artist.into(),
+            client: test_client(),
+        }
+    }
+
+    fn artist_item(name: &str) -> SearchItem {
+        SearchItem::Artist {
+            id: format!("ar-{name}"),
+            name: name.into(),
+            client: test_client(),
+        }
+    }
+
+    /// A cache with one real file per id, which is what
+    /// `CacheIndex::cached_path` requires before a song counts as
+    /// downloaded.
+    fn downloaded(dir: &std::path::Path, ids: &[&str]) -> CacheIndex {
+        let mut index = CacheIndex::default();
+        for id in ids {
+            let path = dir.join(format!("{id}.opus.zst"));
+            std::fs::write(&path, b"audio").unwrap();
+            index.mark_cached(id, path);
+        }
+        index
+    }
+
+    fn names(items: &[SearchItem]) -> Vec<String> {
+        items
+            .iter()
+            .map(|item| item.primary_name().to_string())
+            .collect()
+    }
+
+    /// The album page's stand-ins are that album's songs that are
+    /// really on disk: not the artist's other album, not another
+    /// artist's song on the same album name, not a track of this album
+    /// whose file is missing.
+    #[test]
+    fn the_offline_fallback_lists_only_that_pages_own_downloaded_songs() {
+        let dir = std::env::temp_dir().join(format!("wim-fallback-album-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut corpus = Corpus::new();
+        corpus.add_song(song("a1", "one", "Bladee", "Cold Visions"));
+        corpus.add_song(song("a2", "two", "Bladee", "Cold Visions"));
+        corpus.add_song(song("b1", "three", "Bladee", "Icedancer"));
+        corpus.add_song(song("x1", "four", "Ecco2k", "Cold Visions"));
+        let index = downloaded(&dir, &["a1", "x1"]);
+
+        let fallback = Fallback::for_item(&album_item("Cold Visions", "Bladee"), &corpus, &index);
+        assert_eq!(names(&fallback.tracks), ["one"], "{:?}", fallback.tracks);
+        assert!(fallback.albums.is_empty(), "an album page lists no albums");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// An artist page falls back to its cached songs and its albums,
+    /// matched on the names its live page matches on.
+    #[test]
+    fn an_artist_falls_back_to_its_cached_songs_and_its_albums() {
+        let dir = std::env::temp_dir().join(format!("wim-fallback-artist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut corpus = Corpus::new();
+        corpus.add_subsonic_search_result(
+            crate::subsonic::SearchResult {
+                artists: Vec::new(),
+                albums: vec![
+                    crate::subsonic::Album {
+                        id: "al-cold".into(),
+                        name: "Cold Visions".into(),
+                        artist: "Bladee".into(),
+                    },
+                    crate::subsonic::Album {
+                        id: "al-iced".into(),
+                        name: "Icedancer".into(),
+                        artist: "Bladee".into(),
+                    },
+                    crate::subsonic::Album {
+                        id: "al-e".into(),
+                        name: "E".into(),
+                        artist: "Ecco2k".into(),
+                    },
+                ],
+                songs: Vec::new(),
+            },
+            &test_client(),
+        );
+        corpus.add_song(song("a1", "one", "Bladee", "Cold Visions"));
+        corpus.add_song(song("a2", "two", "Bladee", "Icedancer"));
+        let index = downloaded(&dir, &["a1"]);
+
+        let fallback = Fallback::for_item(&artist_item("Bladee"), &corpus, &index);
+        assert_eq!(names(&fallback.tracks), ["one"], "{:?}", fallback.tracks);
+        assert_eq!(names(&fallback.albums), ["Cold Visions", "Icedancer"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A failed fetch shows the cached stand-ins.
+    #[test]
+    fn a_failed_open_falls_back_to_the_cached_tracks() {
+        let mut loader = Loader::default();
+        let mut view = Some(loader.begin(&test_album("kid a")).unwrap());
+        loader.fallback = Some(Fallback {
+            albums: Vec::new(),
+            tracks: songs_named(&["cached one", "cached two"]),
+        });
+        loader.deliver(
+            loader.generation(),
+            Load::Failed("server gone".into()),
+            &mut view,
+        );
+        let view = view.as_ref().unwrap();
+        assert!(!view.loading);
+        assert_eq!(titles(view), ["cached one", "cached two"]);
+    }
+
+    /// And an answer with nothing in it is the same dead end, so it
+    /// falls back too.
+    #[test]
+    fn an_empty_answer_falls_back_to_the_cached_tracks() {
+        let mut loader = Loader::default();
+        let mut view = Some(loader.begin(&test_album("kid a")).unwrap());
+        loader.fallback = Some(Fallback {
+            albums: Vec::new(),
+            tracks: songs_named(&["cached one"]),
+        });
+        let gen = loader.generation();
+        loader.deliver(
+            gen,
+            Load::Tracks {
+                year: None,
+                tracks: Vec::new(),
+            },
+            &mut view,
+        );
+        loader.deliver(gen, Load::Done, &mut view);
+        let view = view.as_ref().unwrap();
+        assert_eq!(titles(view), ["cached one"]);
+    }
+
+    /// What the server did send stands; the fallback only fills what is
+    /// still empty.
+    #[test]
+    fn what_the_server_sent_wins_over_the_fallback() {
+        let mut loader = Loader::default();
+        let mut view = Some(loader.begin(&test_album("kid a")).unwrap());
+        loader.fallback = Some(Fallback {
+            albums: Vec::new(),
+            tracks: songs_named(&["cached one"]),
+        });
+        let gen = loader.generation();
+        loader.deliver(
+            gen,
+            Load::Tracks {
+                year: Some(2000),
+                tracks: songs_named(&["server one"]),
+            },
+            &mut view,
+        );
+        loader.deliver(gen, Load::Done, &mut view);
+        let view = view.as_ref().unwrap();
+        assert_eq!(titles(view), ["server one"]);
+    }
+
+    /// Spent once: a later reply for the same open cannot resurrect
+    /// the stand-ins into a view that has moved on.
+    #[test]
+    fn the_fallback_is_spent_once() {
+        let mut loader = Loader::default();
+        let mut view = Some(loader.begin(&test_album("kid a")).unwrap());
+        loader.fallback = Some(Fallback {
+            albums: Vec::new(),
+            tracks: songs_named(&["cached one"]),
+        });
+        let gen = loader.generation();
+        loader.deliver(gen, Load::Done, &mut view);
+        assert_eq!(titles(view.as_ref().unwrap()), ["cached one"]);
+        view.as_mut().unwrap().set_tracks(Vec::new());
+        loader.deliver(gen, Load::Done, &mut view);
+        assert!(
+            view.as_ref().unwrap().tracks.is_empty(),
+            "the spent fallback came back"
+        );
+    }
+
+    /// Closing the page drops the stand-ins with it, so one page's
+    /// fallback can never leak into the next.
+    #[test]
+    fn closing_the_page_drops_the_fallback() {
+        let mut loader = Loader::default();
+        let mut view = Some(loader.begin(&test_album("kid a")).unwrap());
+        loader.fallback = Some(Fallback {
+            albums: Vec::new(),
+            tracks: songs_named(&["cached one"]),
+        });
+        loader.invalidate();
+        // a reply tagged with the generation `invalidate` just handed
+        // out (as a fresh open would carry), which is the one reply
+        // `poll` still accepts.
+        loader.deliver(loader.generation(), Load::Done, &mut view);
+        assert!(view.as_ref().unwrap().tracks.is_empty());
+    }
+
+    /// An artist page's fallback fills its albums column too.
+    #[test]
+    fn an_artist_fallback_fills_the_albums_column() {
+        let mut loader = Loader::default();
+        let mut view = Some(loader.begin(&test_artist()).unwrap());
+        loader.fallback = Some(Fallback {
+            albums: vec![album_item("one", "artist"), album_item("two", "artist")],
+            tracks: songs_named(&["cached one"]),
+        });
+        loader.deliver(
+            loader.generation(),
+            Load::Failed("server gone".into()),
+            &mut view,
+        );
+        let view = view.as_ref().unwrap();
+        assert_eq!(view.albums.len(), 2);
+        assert_eq!(titles(view), ["cached one"]);
+        assert_eq!(view.subtitle, song_count(1));
     }
 }

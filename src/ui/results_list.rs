@@ -319,14 +319,19 @@ fn row_label(item: &SearchItem, hovered: bool) -> Cow<'_, str> {
 /// the paint hands the same buffer to every row, where a `format!`
 /// per row was an allocation per visible row every frame. Clears
 /// `out` itself, so a caller cannot leak the previous row into this
-/// one.
-fn write_row_text(out: &mut String, item: &SearchItem, hovered: bool, starred: bool) {
+/// one. `pinned` (a download pinned against cache eviction, see
+/// `CacheIndex::pinned`) leads with `↓`, before the star: same
+/// single-glyph marker mechanism, the glyph saying "on disk for good".
+fn write_row_text(out: &mut String, item: &SearchItem, hovered: bool, starred: bool, pinned: bool) {
     out.clear();
     out.push_str(if hovered { "> " } else { "  " });
     out.push('[');
     out.push(source_code(item));
     out.push(kind_code(item));
     out.push_str("] ");
+    if pinned {
+        out.push_str("↓ ");
+    }
     if starred {
         out.push_str("* ");
     }
@@ -351,6 +356,16 @@ fn is_starred(item: &SearchItem, favorites: &Favorites, remote_starred: &HashSet
     }
 }
 
+/// Display-only mirror of `CacheIndex::is_pinned`, same shape as
+/// `is_starred` above: only remote songs are ever pinned (they are the
+/// only thing that is downloaded), so every other row is plain.
+fn is_pinned(item: &SearchItem, pinned: &HashSet<String>) -> bool {
+    match item {
+        SearchItem::Song { id, .. } => pinned.contains(id),
+        _ => false,
+    }
+}
+
 /// Custom-painted results list: no stock `List` widget. Each row is
 /// `[kind] label`, the selected row rendered near-white, others dim, and
 /// the window scrolls to keep the selection visible without wrapping.
@@ -368,6 +383,11 @@ pub struct ResultsList<'a> {
     pub empty_message: &'a str,
     pub favorites: &'a Favorites,
     pub remote_starred: &'a HashSet<String>,
+    /// Downloaded tracks pinned against cache eviction (a followed
+    /// artist's discography); the rows marked `↓`. Kept as a set the
+    /// host builds once, the same shape as `remote_starred`, since the
+    /// widget holds no cache.
+    pub pinned: &'a HashSet<String>,
     /// Whether the sidebar itself currently holds focus: the selected
     /// row's background only breathes in the focused pane, and sits at
     /// a flat dimmer level otherwise (see `anim::selection_bg`).
@@ -429,6 +449,7 @@ impl Widget for ResultsList<'_> {
                         item,
                         is_selected,
                         is_starred(item, self.favorites, self.remote_starred),
+                        is_pinned(item, self.pinned),
                     );
                     let fitted = truncate_with_ellipsis(&text, area.width as usize);
 
@@ -576,6 +597,7 @@ mod frame_budget {
             empty_message: "",
             favorites: &Favorites::default(),
             remote_starred: &HashSet::new(),
+            pinned: &HashSet::new(),
             focused: true,
             elapsed: Duration::ZERO,
         }
@@ -712,13 +734,13 @@ mod frame_budget {
         let mut buf = String::new();
         let mut borrowed = || {
             for (i, item) in rows.iter().enumerate() {
-                write_row_text(&mut buf, item, i == 0, false);
+                write_row_text(&mut buf, item, i == 0, false, false);
                 std::hint::black_box(&buf);
             }
         };
         let mut formatted = || {
             for (i, item) in rows.iter().enumerate() {
-                std::hint::black_box(super::tests::eager_row_text(item, i == 0, false));
+                std::hint::black_box(super::tests::eager_row_text(item, i == 0, false, false));
             }
         };
         let (reused, fresh) = best_each(5, 200, &mut borrowed, &mut formatted);
@@ -740,7 +762,7 @@ mod frame_budget {
             .enumerate()
             .map(|(i, item)| {
                 let mut s = String::new();
-                write_row_text(&mut s, item, i == 0, false);
+                write_row_text(&mut s, item, i == 0, false, false);
                 s
             })
             .collect();
@@ -778,6 +800,7 @@ mod frame_budget {
                 empty_message: "",
                 favorites: &Favorites::default(),
                 remote_starred: &HashSet::new(),
+                pinned: &HashSet::new(),
                 focused: true,
                 elapsed: Duration::ZERO,
             }
@@ -1077,8 +1100,14 @@ mod tests {
     /// `format!` for the row, both per visible row per frame. Kept as
     /// the definition `write_row_text` has to agree with, and as the
     /// benchmark's other half.
-    pub(super) fn eager_row_text(item: &SearchItem, hovered: bool, starred: bool) -> String {
+    pub(super) fn eager_row_text(
+        item: &SearchItem,
+        hovered: bool,
+        starred: bool,
+        pinned: bool,
+    ) -> String {
         let marker = if hovered { "> " } else { "  " };
+        let pin = if pinned { "↓ " } else { "" };
         let star = if starred { "* " } else { "" };
         let owned: String = if hovered {
             label(item)
@@ -1096,7 +1125,7 @@ mod tests {
             }
         };
         format!(
-            "{marker}[{}{}] {star}{}",
+            "{marker}[{}{}] {pin}{star}{}",
             source_code(item),
             kind_code(item),
             owned
@@ -1156,15 +1185,17 @@ mod tests {
         for item in &items {
             for hovered in [false, true] {
                 for starred in [false, true] {
-                    // the same buffer across every case, so a missing
-                    // `clear` shows up as the previous row's text
-                    // still being in front.
-                    write_row_text(&mut out, item, hovered, starred);
-                    assert_eq!(
-                        out,
-                        eager_row_text(item, hovered, starred),
-                        "{item:?} hovered {hovered} starred {starred}"
-                    );
+                    for pinned in [false, true] {
+                        // the same buffer across every case, so a missing
+                        // `clear` shows up as the previous row's text
+                        // still being in front.
+                        write_row_text(&mut out, item, hovered, starred, pinned);
+                        assert_eq!(
+                            out,
+                            eager_row_text(item, hovered, starred, pinned),
+                            "{item:?} hovered {hovered} starred {starred} pinned {pinned}"
+                        );
+                    }
                 }
             }
         }
@@ -1203,6 +1234,7 @@ mod tests {
             empty_message: "",
             favorites: &Favorites::default(),
             remote_starred: &HashSet::new(),
+            pinned: &HashSet::new(),
             focused: true,
             elapsed: Duration::ZERO,
         }
@@ -1235,6 +1267,7 @@ mod tests {
             empty_message: "nothing here",
             favorites: &Favorites::default(),
             remote_starred: &HashSet::new(),
+            pinned: &HashSet::new(),
             focused: true,
             elapsed: Duration::ZERO,
         }
@@ -1331,6 +1364,7 @@ mod tests {
             empty_message: "",
             favorites: &Favorites::default(),
             remote_starred: &HashSet::new(),
+            pinned: &HashSet::new(),
             focused,
             elapsed,
         }
@@ -1363,6 +1397,7 @@ mod tests {
                 empty_message: "",
                 favorites: &Favorites::default(),
                 remote_starred: &HashSet::new(),
+                pinned: &HashSet::new(),
                 focused: true,
                 elapsed: Duration::ZERO,
             }
@@ -1448,6 +1483,7 @@ mod tests {
             empty_message: "nothing found",
             favorites: &Favorites::default(),
             remote_starred: &HashSet::new(),
+            pinned: &HashSet::new(),
             focused: true,
             elapsed: Duration::ZERO,
         }
@@ -1620,6 +1656,7 @@ mod eyeball {
                 empty_message: "nothing here",
                 favorites: &Favorites::default(),
                 remote_starred: &HashSet::new(),
+                pinned: &HashSet::new(),
                 focused: true,
                 elapsed: Duration::ZERO,
             }
@@ -1645,6 +1682,7 @@ mod eyeball {
             empty_message: "nothing here",
             favorites: &Favorites::default(),
             remote_starred: &HashSet::new(),
+            pinned: &HashSet::new(),
             focused: true,
             elapsed: Duration::ZERO,
         }

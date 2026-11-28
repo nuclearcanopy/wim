@@ -2360,6 +2360,20 @@ pub fn note_playback_started(
         dctx.offline_cache_max_bytes,
     );
 }
+/// Whether a download batch pins its tracks against cache eviction.
+///
+/// A followed artist's discography is only worth having whole, so its
+/// batches pin (`CacheEntry::pinned`, which both eviction paths obey);
+/// manual and listening-habit downloads stay unpinned and are recycled
+/// like every other cache entry. Passed as an argument rather than kept
+/// on `DownloadCtx` so one bundle serves both policies and a call site
+/// cannot inherit the wrong one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pin {
+    Evictable,
+    Pinned,
+}
+
 /// Backs the manual download keybind (`KeyAction::DownloadSelected`)
 /// once its tracks are in hand: downloads every remote song in
 /// `tracks` concurrently (one thread each, see
@@ -2373,10 +2387,17 @@ pub fn note_playback_started(
 /// which is a network fan-out and so happens in `TrackResolver` rather
 /// than here; this used to begin with that call and was the last
 /// blocking request left on the input path.
+///
+/// `pin` decides cache eviction policy (see `Pin`); pinning happens
+/// here, before the transfers, so a budget eviction running against
+/// the shared index mid-batch cannot sweep away a track this batch is
+/// about to place (and a not-yet-downloaded id is a perfectly pinnable
+/// entry).
 pub fn download_tracks(
     tracks: &[SearchItem],
     dctx: &mut DownloadCtx,
     notifications: &mut Notifications,
+    pin: Pin,
 ) -> Downloaded {
     let mut batch = Vec::new();
     let mut already_cached = 0;
@@ -2405,6 +2426,9 @@ pub fn download_tracks(
                     album: album.clone(),
                 },
             );
+            if pin == Pin::Pinned {
+                index.set_pinned(id, true);
+            }
             manifest_changed = true;
         }
         let cached = dctx
@@ -2495,7 +2519,7 @@ pub fn download_resolved(tracks: &[SearchItem], core: &mut CoreCtx) -> Downloade
         offline_cache_max_bytes: core.cfg.offline_cache_max_bytes,
         persist: CacheIndex::save,
     };
-    download_tracks(tracks, &mut dctx, core.notifications)
+    download_tracks(tracks, &mut dctx, core.notifications, Pin::Evictable)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8471,6 +8495,52 @@ mod auto_download_wiring_tests {
             after_first,
             "a second play must not start a second transfer"
         );
+    }
+
+    /// `Pin::Pinned` is not decoration: the manifest and the pin land
+    /// in the cache index before the transfer starts (so a budget
+    /// eviction cannot sweep a track this batch is about to place),
+    /// while `Pin::Evictable`, every manual and listening-habit
+    /// download, records the source but leaves the entry evictable.
+    #[test]
+    fn the_pin_argument_decides_whether_the_batch_is_pinned() {
+        let mut h = Hooks::new();
+        for (id, pin) in [("followed", Pin::Pinned), ("manual", Pin::Evictable)] {
+            let mut dctx = DownloadCtx {
+                cache: &h.cache,
+                download_tx: &h.tx,
+                downloading: &mut h.downloading,
+                day_threshold: 3,
+                offline_download_bitrate_kbps: 192,
+                offline_download_format: "opus",
+                offline_cache_max_bytes: u64::MAX,
+                persist: persist_nowhere,
+            };
+            download_tracks(&[song(id)], &mut dctx, &mut h.notifications, pin);
+        }
+        let idx = h.cache.lock().unwrap();
+        assert!(
+            idx.is_pinned("followed"),
+            "a followed batch pins its tracks"
+        );
+        assert!(
+            !idx.is_pinned("manual"),
+            "a manual download stays evictable"
+        );
+        let sources: Vec<(&str, &cache::DownloadSource)> = idx.download_manifest().collect();
+        let followed = sources
+            .iter()
+            .find(|(id, _)| *id == "followed")
+            .expect("the followed batch records its manifest entry");
+        assert_eq!(
+            followed.1.album, "cold visions",
+            "the manifest keeps the album so offline starts can rebuild the song"
+        );
+        assert!(
+            sources.iter().any(|(id, _)| *id == "manual"),
+            "the manual batch records its manifest entry too"
+        );
+        assert_eq!(idx.pinned_ids().collect::<Vec<_>>(), ["followed"]);
     }
 
     #[test]

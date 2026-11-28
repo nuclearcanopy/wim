@@ -993,6 +993,7 @@ mod tests {
                 empty_message: "",
                 favorites: &Favorites::default(),
                 remote_starred: &HashSet::new(),
+                pinned: &HashSet::new(),
                 focused: true,
                 elapsed: Duration::ZERO,
             }

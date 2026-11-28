@@ -331,6 +331,7 @@ mod tests {
             empty_message: "",
             favorites: &favorites,
             remote_starred: &starred,
+            pinned: &HashSet::new(),
             focused: true,
             elapsed: std::time::Duration::ZERO,
         }
