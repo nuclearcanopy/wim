@@ -170,6 +170,11 @@ pub struct PlayerView<'a> {
     /// overlay, which goes on the `PlayerLayout::art` rect this view
     /// used; same contract as `BrowseListView`.
     pub art_mode: ArtMode,
+    /// Same withholding as `BrowseListView`: while the capability probe
+    /// is outstanding and the config prefers real art, the cover rect
+    /// stays blank (still reserved) instead of flashing the ascii
+    /// stand-in before the answer lands.
+    pub withhold_ascii: bool,
     /// A video is playing in mpv: reserve the cover rect for the native
     /// player status card, independent of the album-art preference.
     pub video: bool,
@@ -256,7 +261,7 @@ impl Widget for PlayerView<'_> {
                         draw_centered(buf, rect, button.y, &label, shade(NEAR_WHITE));
                     }
                 }
-            } else if self.art_mode.is_ascii() {
+            } else if self.art_mode.is_ascii() && !self.withhold_ascii {
                 CachedArt {
                     image: self.art,
                     cell_aspect: self.cell_aspect,
@@ -363,6 +368,7 @@ mod tests {
             art,
             art_key: "a:artist\u{1}album",
             art_mode: ArtMode::AsciiBw,
+            withhold_ascii: false,
             video: false,
             video_note: None,
             gap: None,
@@ -456,6 +462,34 @@ mod tests {
                 "{mode:?} left the rect blank"
             );
         }
+    }
+
+    /// While the capability probe is out, a config that prefers real
+    /// art withholds the interim ascii cover: the art rect is still
+    /// reserved (everything else lands where it did), it just stays
+    /// blank, so a quick album open goes blank then real art and never
+    /// ascii then real art.
+    #[test]
+    fn a_withheld_preview_blanks_the_cover_but_keeps_the_layout() {
+        let painted = grid(&render(60, 24, |_| {}));
+        let blank = grid(&render(60, 24, |v| {
+            v.withhold_ascii = true;
+        }));
+        let cover_cells = |g: &str| g.chars().any(|c| ('\u{2580}'..='\u{258F}').contains(&c));
+        assert!(
+            cover_cells(&painted),
+            "the cover normally rasterizes:\n{painted}"
+        );
+        assert!(
+            !cover_cells(&blank),
+            "the withheld preview stays blank:\n{blank}"
+        );
+        let title_row = |g: &str| g.lines().position(|l| l.contains("a song"));
+        assert_eq!(
+            title_row(&painted),
+            title_row(&blank),
+            "withholding must not move the layout:\n{blank}"
+        );
     }
 
     /// The transport lives on the bottom bar only — one transport, one

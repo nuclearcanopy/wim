@@ -7,6 +7,7 @@
 //! own tests came with it.
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
 
 use ratatui_image::picker::{Picker, ProtocolType};
 
@@ -242,6 +243,17 @@ mod graphics_probe_tests {
                 "{term}/{program} should still be probed"
             );
         }
+    }
+
+    /// The query starts on the first quiet moment after startup,
+    /// whatever is on screen; the gate is what keeps its stdin race
+    /// away from the user's first keystrokes.
+    #[test]
+    fn the_probe_starts_only_once_the_user_is_idle() {
+        assert!(!probe_start_allowed(Duration::from_millis(0)));
+        assert!(!probe_start_allowed(Duration::from_millis(299)));
+        assert!(probe_start_allowed(Duration::from_millis(300)));
+        assert!(probe_start_allowed(Duration::from_secs(1)));
     }
 }
 
@@ -502,6 +514,20 @@ mod protocol_cache_tests {
     }
 }
 
+/// How long the user must be idle before the capability query may
+/// start, wherever they are in the app. The query's reader thread owns
+/// stdin until the terminal answers, so starting it mid-typing can eat
+/// the user's next keystrokes on a terminal that never answers. A
+/// quiet moment after startup costs nothing: by the time an album is
+/// opened the art mode is already settled.
+pub const PROBE_IDLE: Duration = Duration::from_millis(300);
+
+/// Whether that quiet moment has arrived. Split from the clock it is
+/// read off so the gate is testable without a query in flight.
+pub fn probe_start_allowed(idle: Duration) -> bool {
+    idle >= PROBE_IDLE
+}
+
 /// The graphics probe in flight, its answer, and the album-art mode
 /// that follows from it.
 ///
@@ -531,9 +557,10 @@ pub struct ArtProbe {
 }
 
 impl ArtProbe {
-    /// Defer the stdio query until there is artwork to display. The query
-    /// reads stdin, so starting it on the empty home screen can eat the
-    /// user's very first keystrokes on a terminal that does not answer.
+    /// Defer the stdio query until the user has been idle for a moment
+    /// (`probe_start_allowed`), wherever they happen to be. The query
+    /// reads stdin, so starting it mid-typing can eat the user's
+    /// keystrokes on a terminal that does not answer.
     pub fn deferred(asked: config::AlbumArtMode) -> Self {
         let pending = art_mode_for_picker(asked, false);
         Self {
@@ -629,6 +656,27 @@ impl ArtProbe {
     /// alone to report "still detecting".
     pub fn probe_pending(&self) -> bool {
         !self.started || self.answer.is_some()
+    }
+
+    /// Whether the interim ascii cover must stay withheld while the
+    /// capability query is outstanding. `auto` and the `full-*` configs
+    /// prefer real graphics when the terminal turns out to have any, so
+    /// drawing the ascii stand-in first would flash it before the answer
+    /// switches modes; the art rect stays blank until the answer lands.
+    /// An explicit `ascii-*` (or `off`) config asked for exactly this
+    /// rendering and draws immediately. A mode the user cycled by hand
+    /// while the query is out is theirs too: the same "nobody has
+    /// touched it" rule `poll` applies, so `mode == pending` is part of
+    /// the test and a deliberate keypress is never suppressed.
+    pub fn withhold_ascii_preview(&self) -> bool {
+        self.probe_pending()
+            && self.mode == self.pending
+            && matches!(
+                self.asked,
+                config::AlbumArtMode::Auto
+                    | config::AlbumArtMode::FullBw
+                    | config::AlbumArtMode::FullColor
+            )
     }
 
     /// The capability test, asked of the protocol and never of the
@@ -842,5 +890,77 @@ mod art_probe_tests {
         for _ in 0..12 {
             assert_eq!(art.cycle(), None, "said twice");
         }
+    }
+
+    /// The bug the withholding exists for: opening an album before the
+    /// probe landed used to flash the ascii stand-in and then repaint
+    /// the screen in real art. `auto` and the `full-*` configs prefer
+    /// real graphics when the terminal has any, so their interim ascii
+    /// cover is withheld; an explicit ascii/off config draws what it
+    /// asked for immediately.
+    #[test]
+    fn the_ascii_preview_is_withheld_while_the_probe_could_still_upgrade() {
+        for asked in [
+            config::AlbumArtMode::Auto,
+            config::AlbumArtMode::FullBw,
+            config::AlbumArtMode::FullColor,
+        ] {
+            assert!(
+                ArtProbe::deferred(asked).withhold_ascii_preview(),
+                "{asked:?} must not flash ascii before the answer"
+            );
+        }
+        for asked in [
+            config::AlbumArtMode::AsciiBw,
+            config::AlbumArtMode::AsciiColor,
+            config::AlbumArtMode::Off,
+        ] {
+            assert!(
+                !ArtProbe::deferred(asked).withhold_ascii_preview(),
+                "{asked:?} asked for exactly this rendering"
+            );
+        }
+    }
+
+    /// The withholding ends with the answer, whatever it was: real art
+    /// replaces the stand-in on a capable terminal, and on a plain one
+    /// the ascii cover is finally the right thing to draw.
+    #[test]
+    fn the_preview_returns_once_the_probe_is_answered() {
+        for answer in [Some(capable()), Some(silent()), None] {
+            let (mut art, tx) = waiting(config::AlbumArtMode::Auto);
+            assert!(art.withhold_ascii_preview(), "still outstanding");
+            tx.send(answer).unwrap();
+            art.poll();
+            assert!(!art.withhold_ascii_preview(), "the answer has landed");
+        }
+    }
+
+    /// A mode the user cycled by hand while the probe is still out is
+    /// theirs to draw, the same "nobody has touched it" rule `poll`
+    /// applies; the wait must never hold back a deliberate keypress.
+    #[test]
+    fn a_hand_cycled_mode_is_never_withheld() {
+        let (mut art, _tx) = waiting(config::AlbumArtMode::Auto);
+        assert!(art.withhold_ascii_preview(), "untouched while pending");
+        // 'i' before the answer lands. Where it lands comes from the
+        // cycle itself (the full modes are stepped past without a
+        // protocol), so the expectation walks the same steps instead of
+        // hardcoding the order.
+        let mut expected = art.mode();
+        for _ in 0..8 {
+            let (next, _) = expected.cycle(art.real_graphics());
+            expected = next;
+            art.cycle();
+            assert_eq!(art.mode(), expected, "cycle and expectation drifted");
+            if expected.is_ascii() {
+                assert!(
+                    !art.withhold_ascii_preview(),
+                    "ascii chosen by hand must draw immediately"
+                );
+                return;
+            }
+        }
+        panic!("cycling never reached an ascii mode");
     }
 }

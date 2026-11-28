@@ -45,7 +45,7 @@ use wim::eq_menu_keys::{
     adjust_eq_band, eq_label, eq_menu_editor_key, eq_saved_row_hint, persist_eq,
 };
 use wim::focus::{focus_direction_key, focus_in_direction, InputMode};
-use wim::graphics::{cell_aspect, protocol_image, ArtProbe, ProtocolCache};
+use wim::graphics::{cell_aspect, probe_start_allowed, protocol_image, ArtProbe, ProtocolCache};
 use wim::keymap::{key_label, KeyAction, Keymap};
 use wim::layout::{PanelLayout, ResizePanel};
 use wim::lyricspane::LyricsPane;
@@ -1631,10 +1631,14 @@ fn main() -> anyhow::Result<()> {
     // follows from the answer ('i' cycles it from the config's
     // starting point). best-effort: a terminal that answers nothing
     // just leaves the full-* modes unavailable rather than erroring.
-    // Do not query stdin until there is art to show: a non-answering
-    // terminal otherwise races the event loop for the first keystrokes.
+    // Do not query stdin until the user has been idle for a moment
+    // after startup (`probe_start_allowed`): a non-answering terminal
+    // otherwise races the event loop for the first keystrokes.
     let mut art = ArtProbe::deferred(cfg.album_art);
     let mut last_drawn_art_mode = art.mode();
+    // whether the frame last drawn painted the ascii cover, so the
+    // mode-change clear below knows whether glyphs are on screen to erase.
+    let mut ascii_cover_painted = false;
     let mut last_drawn_art: (Option<String>, Option<String>) = (None, None);
     wim::trace_mark!("terminal ready");
     // rebuilt (not re-encoded every frame) whenever the open view's
@@ -1980,23 +1984,35 @@ fn main() -> anyhow::Result<()> {
                 .and_then(|bv| bv.art.as_ref())
                 .or_else(|| cover_art.get(item))
         });
-        if playing_art.is_some() || browse_view.as_ref().is_some_and(|view| view.art.is_some()) {
-            // the terminal query reads stdin, so it only starts once the
-            // user has been idle for a moment, and the event loop stands
-            // aside while it runs (below)
-            if last_input.elapsed() >= Duration::from_millis(300) {
-                art.start();
-            }
+        // the terminal query reads stdin, so it starts on the first quiet
+        // moment after startup, whatever is on screen: by the time an
+        // album is opened the art mode is settled and a cover cannot
+        // flash ascii and then switch to the real image. the event loop
+        // stands aside while the query runs (below).
+        if probe_start_allowed(last_input.elapsed()) {
+            art.start();
         }
         // read once for the whole frame: every write to it (the probe
         // landing, 'i', the settings menu's art row) happens after the
         // draw, so one snapshot is what this frame renders with.
         let art_mode = art.mode();
+        // same snapshot of the ascii preview's withholding (the probe is
+        // still out and the config prefers real art).
+        let withhold_ascii = art.withhold_ascii_preview();
         // A protocol image can change while ratatui's cell buffer stays
-        // identical (the art rectangle is blank in full-art mode). Clear
-        // its diff state so the new inline image is sent immediately.
+        // identical (the art rectangle is blank in full-art mode), so
+        // its diff state is cleared for the new inline image. The clear
+        // is only owed for art that was actually on screen: a stale
+        // terminal-side image when the previous mode was a full one, or
+        // stale ascii glyphs when the previous frame painted them. A
+        // mode change with no art on screen (the probe answering over
+        // the empty home screen) must not repaint everything.
         if art_mode != last_drawn_art_mode {
-            guard.clear()?;
+            if last_drawn_art_mode.is_full()
+                || (last_drawn_art_mode.is_ascii() && ascii_cover_painted)
+            {
+                guard.clear()?;
+            }
             last_drawn_art_mode = art_mode;
         }
         // rebuild either image protocol only when its cover or the art
@@ -2117,6 +2133,9 @@ fn main() -> anyhow::Result<()> {
             ..Default::default()
         };
         guard.terminal.draw(|f| {
+            // reaped below from the frame's own cover sites, so the
+            // mode-change clear only wipes art that was really painted.
+            ascii_cover_painted = false;
             let area = f.area();
             if ui::draw::too_small(f.buffer_mut(), area) {
                 return;
@@ -2494,6 +2513,7 @@ fn main() -> anyhow::Result<()> {
                     art: playing_art,
                     art_key: &coverart::art_key(item),
                     art_mode,
+                    withhold_ascii,
                     // mpv owns frames; Wim reserves this area for an
                     // actionable status card instead of release art.
                     video: now_playing_is_video(&now_playing),
@@ -2533,6 +2553,17 @@ fn main() -> anyhow::Result<()> {
                     aspect,
                 );
                 let player_art_rect = player_layout.and_then(|l| l.art);
+                // whether the frame painted the ascii cover here, the
+                // same conditions `PlayerView` renders it under.
+                if art_mode.is_ascii()
+                    && !withhold_ascii
+                    && player_art_rect.is_some()
+                    && playing_art.is_some()
+                    && !matches!(item, SearchItem::Silence { .. })
+                    && !now_playing_is_video(&now_playing)
+                {
+                    ascii_cover_painted = true;
+                }
                 if now_playing_is_video(&now_playing) {
                     hits.video_sync = player_layout
                         .and_then(|l| ui::player::video_sync_target(l, player_content, true));
@@ -2598,6 +2629,7 @@ fn main() -> anyhow::Result<()> {
                         favorites: &favorites,
                         remote_starred: &remote_starred,
                         art_mode,
+                        withhold_ascii,
                         cell_aspect: aspect,
                         cursor_visible,
                         focused: focus == Focus::Workspace,
@@ -2617,6 +2649,20 @@ fn main() -> anyhow::Result<()> {
                         if let Some(rect) = art_rect {
                             f.render_stateful_widget(StatefulImage::default(), rect, protocol);
                         }
+                    }
+                }
+                // whether the frame painted the ascii cover here, the
+                // same conditions `BrowseListView` renders it under.
+                if art_mode.is_ascii() && !withhold_ascii && bv.art.is_some() {
+                    let (art_rect, _) = browse::layout(
+                        main_content,
+                        bv.art.is_some(),
+                        bv.bio.is_some(),
+                        bv.is_artist,
+                        aspect,
+                    );
+                    if art_rect.is_some() {
+                        ascii_cover_painted = true;
                     }
                 }
             } else if let Some(sug) = &suggestions {

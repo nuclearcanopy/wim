@@ -29,6 +29,12 @@ pub struct BrowseListView<'a> {
     /// rect `browse::layout` gives this widget; this just skips drawing
     /// the rasterized art there instead of drawing under it.
     pub art_mode: ArtMode,
+    /// While the capability probe is outstanding, `auto`/`full-*`
+    /// configs prefer real art when the terminal has any, so the
+    /// interim ascii cover is withheld: the art rect is still reserved,
+    /// it just stays blank until the answer lands rather than flashing
+    /// ascii first and switching after.
+    pub withhold_ascii: bool,
     /// The terminal's real cell height:width ratio (see
     /// `main::cell_aspect`), threaded through to `browse::layout` and
     /// `AsciiArt` so both agree on what "square" actually means here.
@@ -356,7 +362,7 @@ impl Widget for BrowseListView<'_> {
             self.cell_aspect,
         );
         let y = list_area.y;
-        if let Some(rect) = art_rect.filter(|_| self.art_mode.is_ascii()) {
+        if let Some(rect) = art_rect.filter(|_| self.art_mode.is_ascii() && !self.withhold_ascii) {
             CachedArt {
                 image: self.view.art.as_ref(),
                 cell_aspect: self.cell_aspect,
@@ -860,6 +866,7 @@ mod frame_budget {
             favorites: &Favorites::default(),
             remote_starred: &HashSet::new(),
             art_mode: ArtMode::Off,
+            withhold_ascii: false,
             cell_aspect: 2.0,
             cursor_visible: false,
             focused: true,
@@ -1069,6 +1076,7 @@ mod tests {
             favorites: &Favorites::default(),
             remote_starred: &HashSet::new(),
             art_mode: ArtMode::Off,
+            withhold_ascii: false,
             cell_aspect: 2.0,
             cursor_visible: false,
             focused: true,
@@ -1222,6 +1230,7 @@ mod tests {
             favorites: &favorites,
             remote_starred: &remote_starred,
             art_mode: ArtMode::Off,
+            withhold_ascii: false,
             cell_aspect: 2.0,
             cursor_visible: false,
             focused,
@@ -1747,6 +1756,7 @@ mod scroll_feedback_tests {
             favorites: &Favorites::default(),
             remote_starred: &HashSet::new(),
             art_mode: ArtMode::Off,
+            withhold_ascii: false,
             cell_aspect: 2.0,
             cursor_visible: false,
             focused: true,
@@ -1934,6 +1944,7 @@ mod scroll_feedback_tests {
                     favorites: &Favorites::default(),
                     remote_starred: &HashSet::new(),
                     art_mode: ArtMode::Off,
+                    withhold_ascii: false,
                     cell_aspect: 2.0,
                     cursor_visible: false,
                     focused: true,
@@ -1978,6 +1989,7 @@ mod column_alignment_tests {
             favorites: &Favorites::default(),
             remote_starred: &HashSet::new(),
             art_mode: ArtMode::Off,
+            withhold_ascii: false,
             cell_aspect: 2.0,
             cursor_visible: false,
             focused: true,
@@ -2034,6 +2046,7 @@ mod column_alignment_tests {
                 favorites: &Favorites::default(),
                 remote_starred: &HashSet::new(),
                 art_mode: ArtMode::Off,
+                withhold_ascii: false,
                 cell_aspect: 2.0,
                 cursor_visible: false,
                 focused: true,
@@ -2100,6 +2113,7 @@ mod eyeball {
             favorites: &Favorites::default(),
             remote_starred: &HashSet::new(),
             art_mode: ArtMode::Off,
+            withhold_ascii: false,
             cell_aspect: 2.0,
             cursor_visible: false,
             focused: true,
