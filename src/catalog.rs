@@ -7,13 +7,15 @@
 //! here touches app state directly except `merge_catalog_into_app`,
 //! which is the one function the main thread calls *with* its `App`.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::cache;
 use crate::core::{client_for, retain_live_clients};
+use crate::notify::Severity;
 use crate::{app, config, subsonic};
 
 /// How often the background thread (see `spawn_background_sync`)
@@ -30,6 +32,111 @@ pub const AUTO_SYNC_INTERVAL: Duration = Duration::from_secs(45);
 pub struct BackgroundSyncResult {
     pub url: String,
     pub result: NavidromeEverything,
+}
+
+/// What a front end remembers about a server's last sync result: ok or
+/// not, and the words that came with it. The message is what makes
+/// "the same failure twice" silent while a *changed* failure (a
+/// password that went wrong mid-outage) is still worth one notice.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SyncStatus {
+    pub ok: bool,
+    pub message: String,
+}
+
+/// The one place a `BackgroundSyncResult` becomes user-visible state,
+/// shared by both front ends (wim's sync drain and shellswim's
+/// `pump_replies`) so the wording and the offline set cannot drift
+/// between them. `last` is the per-server memory, keyed by the
+/// configured url as it is written in the config (raw); `offline` is
+/// the set of servers currently not working, keyed by normalized url
+/// to match `Client::base_url()` (what `notify_query_changed` gates
+/// remote search against).
+///
+/// At most one note comes out per call, and none at all when the state
+/// did not change. Returns true on an offline->online transition: the
+/// cue for the caller's recovery hooks (nav cache drop, view refresh).
+pub fn apply_sync_result(
+    last: &mut HashMap<String, SyncStatus>,
+    offline: &mut HashSet<String>,
+    url: &str,
+    ok: bool,
+    message: Option<&str>,
+    notes: &mut Vec<(Severity, String)>,
+) -> bool {
+    let normalized = subsonic::normalize_url(url);
+    let said = message.unwrap_or("failed");
+    let previous = last.insert(
+        url.to_string(),
+        SyncStatus {
+            ok,
+            message: said.to_string(),
+        },
+    );
+    let changed = previous
+        .as_ref()
+        .is_none_or(|p| p.ok != ok || p.message != said);
+    match (previous, ok) {
+        // back from being unreachable: the one transition that means
+        // the world changed for the better.
+        (Some(p), true) if !p.ok => {
+            offline.remove(&normalized);
+            notes.push((Severity::Info, format!("{url} is back online")));
+            return true;
+        }
+        (_, true) => {
+            offline.remove(&normalized);
+        }
+        // never online to go offline from: failing the first connect
+        // is its own (never silent) message, already naming the host.
+        (None, false) => {
+            offline.insert(normalized);
+            notes.push((Severity::Error, said.to_string()));
+        }
+        // a real transition, or a failure whose words changed
+        // mid-outage: once, never per probe.
+        (Some(_), false) if changed => {
+            offline.insert(normalized);
+            notes.push((Severity::Alert, format!("{said}; retrying")));
+        }
+        // same failure as last time: the state did not change, so
+        // neither does the screen.
+        (Some(_), false) => {
+            offline.insert(normalized);
+        }
+    }
+    false
+}
+
+/// Whether the first sync is still incomplete: some configured server
+/// has yet to report anything, and nothing has answered ok yet. Keeps
+/// "connecting..." honest, and clears it the moment there is nothing
+/// left to connect to.
+pub fn sync_still_starting(
+    reported: &HashMap<String, SyncStatus>,
+    configured: &[config::NavidromeConfig],
+) -> bool {
+    !reported.values().any(|s| s.ok)
+        && configured
+            .iter()
+            .any(|nav| !reported.contains_key(&nav.url))
+}
+
+/// How long until an unreachable server is probed again, per failed
+/// probe (0 on entering the offline state): 5s, 10s, then
+/// `PROBE_CAP` forever. Worst-case recovery detection is
+/// `PROBE_CAP`, and a probe is one `ping` against the ~65 requests a
+/// full pass costs, so a dead server is *cheaper* to keep around than
+/// re-fetching it every `AUTO_SYNC_INTERVAL` used to be.
+const PROBE_BASE: Duration = Duration::from_secs(5);
+const PROBE_CAP: Duration = Duration::from_secs(15);
+
+/// The recovery-probe schedule. Pure, so the sequence is one unit
+/// test and tests can run the whole cadence in milliseconds.
+fn probe_delay(fails: u32) -> Duration {
+    PROBE_BASE
+        .saturating_mul(2u32.saturating_pow(fails.min(2)))
+        .min(PROBE_CAP)
 }
 
 /// Runs forever on its own thread, re-fetching every server's catalog
@@ -53,20 +160,149 @@ pub fn spawn_background_sync(
             &result_tx,
             &servers_rx,
             fetch_navidrome_everything,
+            probe_delay,
         )
     });
+}
+
+/// The cadence state machine per server. `Online` is "fetch every
+/// `AUTO_SYNC_INTERVAL`"; `Offline` is "the server never answered, so
+/// probe it cheaply until it does" (see `probe_delay`). A server that
+/// answers but errors (5xx, refused credentials, a captive portal)
+/// stays `Online`: a congested-but-alive link must not oscillate
+/// between full fetches and probes.
+#[derive(Clone, Copy)]
+enum Health {
+    Online,
+    /// Never answered. `fails` counts failed probes; the next one is
+    /// `probe_schedule(fails)` away.
+    Offline {
+        fails: u32,
+    },
+}
+
+/// Per-server state inside the loop.
+struct ServerState {
+    health: Health,
+    /// When this server is looked at next: `AUTO_SYNC_INTERVAL` after
+    /// its last fetch, `probe_schedule(fails)` after its last probe.
+    next_due: Instant,
+    /// The friendly message last delivered for this server, so one
+    /// failure is reported once, not per pass and not per probe.
+    last_error: Option<String>,
+}
+
+/// What one server's slot in a pass produced. `fetch` is the catalog
+/// outcome when a full fetch ran; `reach` is a reachability probe:
+/// the whole answer for an offline server's recovery check, or a
+/// failed fetch's "did the server answer at all" classification.
+/// `built` is a client the slot had to build, kept warm for the next
+/// pass.
+struct Slot {
+    url: String,
+    fetch: Option<NavidromeEverything>,
+    reach: Option<subsonic::Reachability>,
+    built: Option<Arc<subsonic::Client>>,
+}
+
+/// One server's slot in one pass: the action is decided from its
+/// health (full fetch vs recovery probe), and a probe that finds the
+/// network back runs the full fetch right away, same thread, warm
+/// connection. Runs on a worker inside the pass's `thread::scope`.
+fn pass_slot(
+    nav: &config::NavidromeConfig,
+    down: bool,
+    clients: &[Arc<subsonic::Client>],
+    fetch: &impl Fn(&config::NavidromeConfig, &[Arc<subsonic::Client>]) -> NavidromeEverything,
+) -> Slot {
+    let url = nav.url.clone();
+    if !down {
+        let result = fetch(nav, clients);
+        // a failed fetch has to be classified: "the server never
+        // answered" alone is what earns the probe cadence.
+        let mut slot = Slot {
+            url,
+            fetch: Some(result),
+            reach: None,
+            built: None,
+        };
+        if slot.fetch.as_ref().is_some_and(|r| r.is_err()) {
+            let client = client_for(nav, clients).ok();
+            slot.reach = client.as_ref().map(|c| c.reachability());
+            slot.built = client;
+        }
+        return slot;
+    }
+    let Some(client) = client_for(nav, clients).ok() else {
+        // not even a client to probe with (a config nothing parses
+        // into): as unreachable as it gets.
+        return Slot {
+            url,
+            fetch: None,
+            reach: Some(subsonic::Reachability::Unreachable { why: String::new() }),
+            built: None,
+        };
+    };
+    let reach = client.reachability();
+    if !reach.answered() {
+        return Slot {
+            url,
+            fetch: None,
+            reach: Some(reach),
+            built: Some(client),
+        };
+    }
+    let mut live = clients.to_vec();
+    live.push(client.clone());
+    Slot {
+        url,
+        fetch: Some(fetch(nav, &live)),
+        reach: Some(reach),
+        built: Some(client),
+    }
+}
+
+/// Adopts a new configured list. Gone is gone: health, probe cadence
+/// and last message all drop with the url, so a re-added profile is a
+/// fresh first sync. A kept server keeps its health but is due at
+/// once, same as the old "a changed list syncs at once" behavior.
+fn adopt_servers(
+    servers: &mut Vec<config::NavidromeConfig>,
+    state: &mut HashMap<String, ServerState>,
+    updated: Vec<config::NavidromeConfig>,
+) {
+    state.retain(|url, _| updated.iter().any(|nav| &nav.url == url));
+    for nav in &updated {
+        state
+            .entry(nav.url.clone())
+            .or_insert_with(|| ServerState {
+                health: Health::Online,
+                next_due: Instant::now(),
+                last_error: None,
+            })
+            .next_due = Instant::now();
+    }
+    *servers = updated;
 }
 
 /// The loop itself, with the fetch injected: a pass takes as long as
 /// the network does, and what happens to its answers when the server
 /// list changes underneath it needs no server to test.
+/// `probe_schedule` says how long an unreachable server waits before
+/// its next recovery probe (see `probe_delay`), injected so tests can
+/// run the cadence in milliseconds.
 fn sync_loop(
     initial_servers: Vec<config::NavidromeConfig>,
     result_tx: &mpsc::Sender<BackgroundSyncResult>,
     servers_rx: &mpsc::Receiver<Vec<config::NavidromeConfig>>,
     fetch: impl Fn(&config::NavidromeConfig, &[Arc<subsonic::Client>]) -> NavidromeEverything + Sync,
+    probe_schedule: impl Fn(u32) -> Duration,
 ) {
-    let mut servers = initial_servers;
+    // seeded through `adopt_servers` like every later list change:
+    // the reporting state below is keyed by url and a pass whose slot
+    // finds no entry drops its answer on the floor, so servers the
+    // loop starts with would sync to nobody until the list changed.
+    let mut servers = Vec::new();
     let mut first_pass = true;
     // kept across passes: `Client::new` re-reads `password_file`
     // off disk and starts with a cold connection pool, and this
@@ -74,34 +310,49 @@ fn sync_loop(
     // rebuilding per pass is pure waste. the sync thread cannot see
     // the corpus's clients (different thread), so it keeps its own.
     let mut clients: Vec<Arc<subsonic::Client>> = Vec::new();
+    // per-server cadence and reporting state, keyed by the configured
+    // url like `BackgroundSyncResult` is.
+    let mut state: HashMap<String, ServerState> = HashMap::new();
+    adopt_servers(&mut servers, &mut state, initial_servers);
     loop {
         retain_live_clients(&mut clients, &servers);
-        // independent per-server requests, so run them
-        // concurrently rather than making every server wait for
-        // the one before it.
-        let results: Vec<BackgroundSyncResult> = thread::scope(|scope| {
-            servers
+        let now = Instant::now();
+        // a pass covers whichever servers are due: an online one on
+        // its interval, an offline one on its probe schedule. all in
+        // one scope, so five black-holed servers cost five concurrent
+        // connect timeouts, not five in series.
+        let slots: Vec<Slot> = thread::scope(|scope| {
+            // shared refs, so the per-server closures below capture
+            // copies rather than moving anything out of this scope.
+            let clients: &[Arc<subsonic::Client>] = &clients;
+            let fetch = &fetch;
+            let handles: Vec<_> = servers
                 .iter()
-                .map(|nav| (nav.url.clone(), scope.spawn(|| fetch(nav, &clients))))
-                .collect::<Vec<_>>()
+                .filter(|nav| state.get(&nav.url).is_none_or(|s| s.next_due <= now))
+                .map(|nav| {
+                    let down = matches!(
+                        state.get(&nav.url).map(|s| s.health),
+                        Some(Health::Offline { .. })
+                    );
+                    let url = nav.url.clone();
+                    (
+                        url.clone(),
+                        scope.spawn(move || pass_slot(nav, down, clients, fetch)),
+                    )
+                })
+                .collect();
+            handles
                 .into_iter()
-                .map(|(url, handle)| BackgroundSyncResult {
-                    url,
-                    result: handle
-                        .join()
-                        .unwrap_or_else(|_| Err("panicked while syncing".to_string())),
+                .map(|(url, handle)| {
+                    handle.join().unwrap_or_else(|_| Slot {
+                        url,
+                        fetch: Some(Err("panicked while syncing".to_string())),
+                        reach: None,
+                        built: None,
+                    })
                 })
                 .collect()
         });
-        // take delivery of any client this pass had to build, so
-        // the next one reuses it.
-        for r in &results {
-            if let Ok((catalog, _)) = &r.result {
-                if !clients.iter().any(|c| Arc::ptr_eq(c, &catalog.client)) {
-                    clients.push(catalog.client.clone());
-                }
-            }
-        }
         if first_pass && !servers.is_empty() {
             crate::trace_mark!("navidrome: first sync landed");
             first_pass = false;
@@ -112,24 +363,101 @@ fn sync_loop(
         // `stale_sync_reply_tests`.
         let mut outran = false;
         while let Ok(updated) = servers_rx.try_recv() {
-            servers = updated;
+            adopt_servers(&mut servers, &mut state, updated);
             outran = true;
         }
-        for result in results {
+        let pass_done = Instant::now();
+        for slot in slots {
+            if let Some(built) = slot.built {
+                if !clients.iter().any(|c| Arc::ptr_eq(c, &built)) {
+                    clients.push(built);
+                }
+            }
             // by url, which is what identifies a reply on this channel
             // (main.rs keys its offline/online map off it).
-            if !servers.iter().any(|nav| nav.url == result.url) {
+            if !servers.iter().any(|nav| nav.url == slot.url) {
                 continue;
             }
-            if result_tx.send(result).is_err() {
-                return; // main thread is gone (shutting down)
+            let Some(server) = state.get_mut(&slot.url) else {
+                continue;
+            };
+            match slot.fetch {
+                Some(Ok((catalog, starred))) => {
+                    // take delivery of any client this pass had to
+                    // build, so the next one reuses it.
+                    if !clients.iter().any(|c| Arc::ptr_eq(c, &catalog.client)) {
+                        clients.push(catalog.client.clone());
+                    }
+                    server.health = Health::Online;
+                    server.next_due = pass_done + AUTO_SYNC_INTERVAL;
+                    server.last_error = None;
+                    let result = BackgroundSyncResult {
+                        url: slot.url,
+                        result: Ok((catalog, starred)),
+                    };
+                    if result_tx.send(result).is_err() {
+                        return; // main thread is gone (shutting down)
+                    }
+                }
+                Some(Err(message)) => {
+                    // "never answered" is what earns the probe
+                    // cadence; an answered-but-broken server keeps the
+                    // regular one so a slow link cannot oscillate.
+                    let answered = slot.reach.is_some_and(|r| r.answered());
+                    server.health = if answered {
+                        Health::Online
+                    } else {
+                        Health::Offline { fails: 0 }
+                    };
+                    server.next_due = pass_done
+                        + if answered {
+                            AUTO_SYNC_INTERVAL
+                        } else {
+                            probe_schedule(0)
+                        };
+                    // the delivery discipline: one failure is
+                    // reported once, and again only when its words
+                    // change (a password that went wrong mid-outage),
+                    // never per pass or per probe.
+                    if server.last_error.as_deref() != Some(message.as_str()) {
+                        server.last_error = Some(message.clone());
+                        let result = BackgroundSyncResult {
+                            url: slot.url,
+                            result: Err(message),
+                        };
+                        if result_tx.send(result).is_err() {
+                            return;
+                        }
+                    }
+                }
+                None => {
+                    // a probe that stayed unanswered: silence (the
+                    // entry failure was reported once), just back off
+                    // further.
+                    let Health::Offline { fails } = &mut server.health else {
+                        continue;
+                    };
+                    *fails += 1;
+                    server.next_due = pass_done + probe_schedule(*fails);
+                }
             }
         }
         if outran {
             continue; // a changed list syncs at once, not in 45s
         }
-        match servers_rx.recv_timeout(AUTO_SYNC_INTERVAL) {
-            Ok(updated) => servers = updated,
+        // sleep until whatever is due next: an offline server's 5s
+        // probe must not wait out the interval, and a server due every
+        // second must not wake this loop per second either.
+        let now = Instant::now();
+        let wait = servers
+            .iter()
+            .filter_map(|nav| state.get(&nav.url))
+            .map(|s| s.next_due.saturating_duration_since(now))
+            .min()
+            .unwrap_or(AUTO_SYNC_INTERVAL)
+            .clamp(Duration::from_millis(1), AUTO_SYNC_INTERVAL);
+        match servers_rx.recv_timeout(wait) {
+            Ok(updated) => adopt_servers(&mut servers, &mut state, updated),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -835,6 +1163,9 @@ mod stale_sync_reply_tests {
                     }
                     Err(format!("{} is unreachable", nav.url))
                 },
+                // the cadence is not what these tests are about; any
+                // probe they trigger runs in milliseconds.
+                |_| Duration::from_millis(50),
             )
         });
 
@@ -891,6 +1222,9 @@ mod stale_sync_reply_tests {
                     }
                     Err(format!("{} is unreachable", nav.url))
                 },
+                // the cadence is not what these tests are about; any
+                // probe they trigger runs in milliseconds.
+                |_| Duration::from_millis(50),
             )
         });
 
@@ -921,6 +1255,435 @@ mod stale_sync_reply_tests {
             AUTO_SYNC_INTERVAL > Duration::from_secs(2),
             "this only proves anything while the interval is longer than the wait"
         );
+    }
+}
+
+/// What a sync outcome makes visible: the delivery discipline (one
+/// failure reported once, a changed failure worth a second word, one
+/// recovery note) and the shared "connecting..." rule. Both front ends
+/// run these exact helpers, so the wording and the offline set cannot
+/// drift between wim and shellswim.
+#[cfg(test)]
+mod sync_reporting_tests {
+    use super::*;
+    use crate::notify::Severity;
+
+    fn nav(url: &str) -> config::NavidromeConfig {
+        config::NavidromeConfig {
+            url: url.into(),
+            username: "ana".into(),
+            password: Some("pw".into()),
+            password_file: None,
+            max_bitrate_kbps: None,
+            transcode_format: None,
+        }
+    }
+
+    fn apply(
+        last: &mut HashMap<String, SyncStatus>,
+        offline: &mut HashSet<String>,
+        url: &str,
+        ok: bool,
+        message: Option<&str>,
+    ) -> (Vec<(Severity, String)>, bool) {
+        let mut notes = Vec::new();
+        let recovered = apply_sync_result(last, offline, url, ok, message, &mut notes);
+        (notes, recovered)
+    }
+
+    /// The failure half of the truth table: a first failure is one
+    /// error, the identical failure again is silence (the state did
+    /// not change), and a failure whose words changed mid-outage is
+    /// worth one retrying note.
+    #[test]
+    fn a_failure_is_reported_once_unless_its_words_change() {
+        let mut last = HashMap::new();
+        let mut offline = HashSet::new();
+        let down = "ping: timed out (check the server and your network)";
+
+        let (notes, recovered) = apply(
+            &mut last,
+            &mut offline,
+            "https://a.example",
+            false,
+            Some(down),
+        );
+        assert_eq!(notes, vec![(Severity::Error, down.to_string())]);
+        assert!(!recovered);
+
+        let (notes, recovered) = apply(
+            &mut last,
+            &mut offline,
+            "https://a.example",
+            false,
+            Some(down),
+        );
+        assert!(notes.is_empty(), "the identical failure twice is silence");
+        assert!(!recovered);
+
+        let (notes, _) = apply(
+            &mut last,
+            &mut offline,
+            "https://a.example",
+            false,
+            Some("ping: wrong username or password"),
+        );
+        assert_eq!(
+            notes,
+            vec![(
+                Severity::Alert,
+                "ping: wrong username or password; retrying".to_string()
+            )]
+        );
+    }
+
+    /// A server that was reachable and now is not is a transition too,
+    /// reported the same retrying way.
+    #[test]
+    fn a_server_that_was_ok_and_now_fails_says_retrying() {
+        let mut last = HashMap::new();
+        let mut offline = HashSet::new();
+        apply(&mut last, &mut offline, "https://a.example", true, None);
+
+        let (notes, recovered) = apply(
+            &mut last,
+            &mut offline,
+            "https://a.example",
+            false,
+            Some("ping: no route"),
+        );
+        assert_eq!(
+            notes,
+            vec![(Severity::Alert, "ping: no route; retrying".to_string())]
+        );
+        assert!(!recovered);
+        assert!(offline.contains("https://a.example"));
+    }
+
+    /// Recovery is the one transition that means the world changed for
+    /// the better: one info note, the offline set cleared, and the
+    /// return value is the caller's cue for its refresh hooks. The
+    /// first ok of a fresh server is silent (nothing was wrong).
+    #[test]
+    fn recovery_is_one_note_and_clears_the_offline_set() {
+        let mut last = HashMap::new();
+        let mut offline = HashSet::new();
+        apply(
+            &mut last,
+            &mut offline,
+            "https://a.example",
+            false,
+            Some("ping: no route"),
+        );
+        assert!(offline.contains("https://a.example"));
+
+        let (notes, recovered) = apply(&mut last, &mut offline, "https://a.example", true, None);
+        assert!(recovered);
+        assert_eq!(
+            notes,
+            vec![(
+                Severity::Info,
+                "https://a.example is back online".to_string()
+            )]
+        );
+        assert!(offline.is_empty());
+
+        let (notes, recovered) = apply(&mut last, &mut offline, "https://a.example", true, None);
+        assert!(notes.is_empty(), "an unchanged ok is silence");
+        assert!(!recovered);
+
+        let (notes, recovered) = apply(&mut last, &mut offline, "https://b.example", true, None);
+        assert!(notes.is_empty(), "a first ok was never a problem");
+        assert!(!recovered);
+    }
+
+    /// The report map keys the configured spelling (raw url); the
+    /// offline set keys what `Client::base_url` returns, since that is
+    /// what `notify_query_changed` gates against.
+    #[test]
+    fn the_offline_set_is_keyed_by_normalized_url() {
+        let mut last = HashMap::new();
+        let mut offline = HashSet::new();
+        apply(
+            &mut last,
+            &mut offline,
+            "a.example",
+            false,
+            Some("ping: no route"),
+        );
+        assert!(last.contains_key("a.example"), "the map keys the raw url");
+        assert!(
+            offline.contains(&subsonic::normalize_url("a.example")),
+            "the set keys the normalized url"
+        );
+    }
+
+    /// "connecting..." is over when every configured server has
+    /// reported or anything answered ok, whichever comes first: only a
+    /// server nothing has been heard from at all keeps it up.
+    #[test]
+    fn connecting_ends_when_a_server_answers_or_all_have_reported() {
+        let servers = vec![nav("https://a.example"), nav("https://b.example")];
+        let mut reported = HashMap::new();
+        assert!(sync_still_starting(&reported, &servers));
+
+        reported.insert(
+            "https://a.example".into(),
+            SyncStatus {
+                ok: false,
+                message: "down".into(),
+            },
+        );
+        assert!(
+            sync_still_starting(&reported, &servers),
+            "one reported (unreachable), one still to connect to"
+        );
+
+        reported.insert(
+            "https://b.example".into(),
+            SyncStatus {
+                ok: false,
+                message: "down".into(),
+            },
+        );
+        assert!(
+            !sync_still_starting(&reported, &servers),
+            "every configured server has answered, even if negatively"
+        );
+
+        let mut reported = HashMap::new();
+        reported.insert(
+            "https://a.example".into(),
+            SyncStatus {
+                ok: true,
+                message: String::new(),
+            },
+        );
+        assert!(
+            !sync_still_starting(&reported, &servers),
+            "one ok ends it even with a server still unreported"
+        );
+    }
+}
+
+/// The cadence the sync loop runs per server: a full pass every
+/// `AUTO_SYNC_INTERVAL` while reachable, and once a fetch finds a
+/// server *unanswered*, single-ping probes on the `probe_delay` backoff
+/// until one answers, at which point the same pass fills in the full
+/// fetch. `sync_loop` runs with an injected fetch and probe schedule,
+/// so every claim here is about how often the loop does work, not
+/// about any real network.
+#[cfg(test)]
+mod probe_cadence_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn nav(url: &str) -> config::NavidromeConfig {
+        config::NavidromeConfig {
+            url: url.into(),
+            username: "ana".into(),
+            password: Some("pw".into()),
+            password_file: None,
+            max_bitrate_kbps: None,
+            transcode_format: None,
+        }
+    }
+
+    /// The real schedule: 5s, 10s, then `PROBE_CAP` forever. The cap
+    /// is both the worst-case recovery detection and the reason a dead
+    /// server is cheaper to keep than refetching it every interval.
+    #[test]
+    fn probe_delay_backs_off_and_caps() {
+        assert_eq!(probe_delay(0), Duration::from_secs(5));
+        assert_eq!(probe_delay(1), Duration::from_secs(10));
+        assert_eq!(probe_delay(2), PROBE_CAP);
+        assert_eq!(probe_delay(3), PROBE_CAP);
+        assert_eq!(probe_delay(100), PROBE_CAP, "no arithmetic blowup");
+    }
+
+    /// A raw server that hangs up on every request until `open` is
+    /// set, then answers `ping` with ok. Returns its url and a counter
+    /// of the requests it actually read.
+    fn start_server(open: Arc<AtomicBool>) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = requests.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (counted, open) = (counted.clone(), open.clone());
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut writer = stream;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        loop {
+                            let mut header = String::new();
+                            match reader.read_line(&mut header) {
+                                Ok(0) => return,
+                                Ok(_) if header.trim().is_empty() => break,
+                                Ok(_) => {}
+                                Err(_) => return,
+                            }
+                        }
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        if !open.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let body = r#"{"subsonic-response":{"status":"ok"}}"#;
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if writer.write_all(response.as_bytes()).is_err() {
+                            return;
+                        }
+                        let _ = writer.flush();
+                    }
+                });
+            }
+        });
+        (url, requests)
+    }
+
+    /// A server that stops answering is reported once and then probed
+    /// cheaply: one `ping` per probe, no full fetch in between and no
+    /// repeated message. The first probe that answers runs the full
+    /// fetch in the same pass and delivers it, and recovery ends the
+    /// probing entirely.
+    #[test]
+    fn a_dead_server_is_probed_cheaply_until_a_probe_answers() {
+        let open = Arc::new(AtomicBool::new(false));
+        let (url, requests) = start_server(open.clone());
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let counted = fetches.clone();
+        let (result_tx, result_rx) = mpsc::channel();
+        let (_servers_tx, servers_rx) = mpsc::channel();
+        thread::spawn(move || {
+            sync_loop(
+                vec![nav(&url)],
+                &result_tx,
+                &servers_rx,
+                move |nav, _live| {
+                    if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Err("fetch down".to_string());
+                    }
+                    Ok((
+                        FetchedCatalog {
+                            client: Arc::new(subsonic::Client::new(nav).unwrap()),
+                            artists: Vec::new(),
+                            albums: Vec::new(),
+                            playlists: Vec::new(),
+                            warnings: Vec::new(),
+                        },
+                        Vec::new(),
+                    ))
+                },
+                // the real cadence is 5s/10s/15s; milliseconds run
+                // the same machine here.
+                |_| Duration::from_millis(50),
+            )
+        });
+
+        let first = result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the failed fetch is reported");
+        assert!(first.result.is_err());
+        // the outage phase: attempts keep dying at the server, and the
+        // only work the loop does about it is one ping per probe.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while requests.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            1,
+            "dead probes must never trigger a full fetch"
+        );
+        assert!(
+            result_rx.try_recv().is_err(),
+            "dead probes are silent: the failure was reported once"
+        );
+
+        // the network comes back; the next probe answers and its own
+        // pass fills in the full fetch.
+        open.store(true, Ordering::SeqCst);
+        let second = result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("recovery delivers");
+        assert!(second.result.is_ok());
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            2,
+            "exactly one fetch per pass the probe answered"
+        );
+        assert!(result_rx.try_recv().is_err(), "recovery is delivered once");
+        // probing stops at recovery: the request counter freezes.
+        let frozen = requests.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            frozen,
+            "a recovered server waits out the interval, it is not probed"
+        );
+    }
+
+    /// A changed server list syncs at once, but a kept server keeps
+    /// its cadence: one that is offline is probed again, not refetched
+    /// (its health and backoff survive the edit), while the new profile
+    /// gets its first pass immediately.
+    #[test]
+    fn a_changed_list_keeps_a_kept_server_on_its_cadence() {
+        let fetch_a = Arc::new(AtomicUsize::new(0));
+        let fetch_b = Arc::new(AtomicUsize::new(0));
+        let (a_counted, b_counted) = (fetch_a.clone(), fetch_b.clone());
+        let (result_tx, result_rx) = mpsc::channel();
+        let (servers_tx, servers_rx) = mpsc::channel();
+        thread::spawn(move || {
+            sync_loop(
+                vec![nav("https://a.invalid")],
+                &result_tx,
+                &servers_rx,
+                move |nav, _live| {
+                    if nav.url.contains("a.invalid") {
+                        a_counted.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        b_counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(format!("{} is unreachable", nav.url))
+                },
+                |_| Duration::from_millis(50),
+            )
+        });
+
+        let first = result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a reports");
+        assert_eq!(first.url, "https://a.invalid");
+        servers_tx
+            .send(vec![nav("https://a.invalid"), nav("https://b.invalid")])
+            .unwrap();
+        let second = result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the added profile is synced at once");
+        assert_eq!(second.url, "https://b.invalid");
+
+        // several of a's probe windows pass: it is probed and stays
+        // silent while b follows it into the same quiet.
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            fetch_a.load(Ordering::SeqCst),
+            1,
+            "a kept offline server is probed, not refetched"
+        );
+        assert_eq!(fetch_b.load(Ordering::SeqCst), 1);
+        assert!(result_rx.try_recv().is_err(), "nothing repeats per probe");
     }
 }
 

@@ -580,6 +580,18 @@ impl Client {
         Ok(value)
     }
 
+    /// Drops every cached navigation answer for this server. The
+    /// recovery hook when a server comes back from being unreachable:
+    /// an outage can outlive `NAV_CACHE_TTL`, and
+    /// `invalidate_on_catalog_change` only fires on catalog-visible
+    /// changes, so otherwise views could keep serving answers from
+    /// before the outage until the ttl caught up.
+    pub fn drop_nav_cache(&self) {
+        if let Ok(mut cache) = self.nav_cache.lock() {
+            cache.clear();
+        }
+    }
+
     /// Drops every cached navigation answer for this server when
     /// `ids` differ from what the same endpoint answered last time.
     /// Called from the catalog endpoints, which is what makes the
@@ -1731,6 +1743,17 @@ pub fn normalize_url(url: &str) -> String {
     } else {
         format!("https://{trimmed}")
     }
+}
+
+/// The host of a configured server url ("navidrome.example.com"), for
+/// messages that name the server without its scheme, path or port.
+/// Config text, so a parse failure falls back to the raw string
+/// rather than saying nothing at all.
+pub fn url_host(url: &str) -> String {
+    url::Url::parse(&normalize_url(url))
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| url.trim().to_string())
 }
 
 /// Stable, credential-free server identity suitable for plaintext cache

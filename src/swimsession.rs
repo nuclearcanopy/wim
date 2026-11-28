@@ -106,7 +106,7 @@ pub struct SwimSession {
     pub scan_rx: Receiver<library::ScanBatch>,
     pub sync_rx: Receiver<BackgroundSyncResult>,
     pub servers_tx: mpsc::Sender<Vec<config::NavidromeConfig>>,
-    pub server_reachable: HashMap<String, bool>,
+    pub server_reachable: HashMap<String, catalog::SyncStatus>,
     /// What the core hands over to the front-end (`SwimSurface`).
     pub swim: SwimSurface,
     pub console: Console,
@@ -477,28 +477,51 @@ impl SwimSession {
     /// that finished since the last call.
     pub fn pump_replies(&mut self, player: &dyn Player, width: usize) {
         while let Ok(sync) = self.sync_rx.try_recv() {
-            self.app.syncing_servers = false;
-            match sync.result {
-                Ok((catalog, starred)) => {
-                    if let Some(warning) = catalog::merge_catalog_into_app(&mut self.app, catalog) {
-                        self.notifications.push(Severity::Alert, warning);
-                    }
-                    self.remote_starred.extend(starred);
-                    if self.server_reachable.insert(sync.url.clone(), true) == Some(false) {
-                        self.notifications
-                            .push(Severity::Info, format!("{} is back online", sync.url));
+            let mut notes = Vec::new();
+            let ok = sync.result.is_ok();
+            let recovered = catalog::apply_sync_result(
+                &mut self.server_reachable,
+                &mut self.app.offline_servers,
+                &sync.url,
+                ok,
+                match &sync.result {
+                    Ok(_) => None,
+                    Err(message) => Some(message.as_str()),
+                },
+                &mut notes,
+            );
+            // reported either way: only a server nothing has been
+            // heard from at all keeps "connecting" up.
+            if ok
+                || !catalog::sync_still_starting(
+                    &self.server_reachable,
+                    &self.cfg.navidrome_servers,
+                )
+            {
+                self.app.syncing_servers = false;
+            }
+            if let Ok((catalog, starred)) = sync.result {
+                if let Some(warning) = catalog::merge_catalog_into_app(&mut self.app, catalog) {
+                    self.notifications.push(Severity::Alert, warning);
+                }
+                self.remote_starred.extend(starred);
+            }
+            for (severity, text) in notes {
+                self.notifications.push(severity, text);
+            }
+            if recovered {
+                // no browse view to refresh here, but the nav caches
+                // and a typed query get the same recovery treatment
+                // wim's sync drain gives them.
+                let back = crate::subsonic::normalize_url(&sync.url);
+                for client in self.app.corpus.remote_clients() {
+                    if client.base_url() == back {
+                        client.drop_nav_cache();
                     }
                 }
-                Err(message) => match self.server_reachable.insert(sync.url.clone(), false) {
-                    None => self
-                        .notifications
-                        .push(Severity::Error, format!("{}: {message}", sync.url)),
-                    Some(true) => self.notifications.push(
-                        Severity::Alert,
-                        format!("{} went offline: {message}", sync.url),
-                    ),
-                    Some(false) => {}
-                },
+                if !self.app.query.trim().is_empty() {
+                    core::notify_query_changed(&self.app, &self.remote_search_tx);
+                }
             }
         }
         let mut answered = false;

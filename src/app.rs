@@ -3,6 +3,7 @@
 //! don't have in this headless build/test context).
 
 use std::cell::OnceCell;
+use std::collections::HashSet;
 
 use crossterm::event::KeyCode;
 
@@ -150,6 +151,12 @@ pub struct App {
     pub scanning_library: bool,
     pub syncing_servers: bool,
     pub loading_cached_catalog: bool,
+    /// The servers whose last sync result was a failure, keyed by
+    /// normalized url (so `Client::base_url()` matches): remote search
+    /// does not ask them anything (see `core::notify_query_changed`),
+    /// and an empty result list can say "retrying" instead of "add a
+    /// server". Maintained only through `catalog::apply_sync_result`.
+    pub offline_servers: HashSet<String>,
     /// vim-style pending leader key, currently only used for `gg`.
     pending: Option<char>,
 }
@@ -178,6 +185,7 @@ impl App {
             scanning_library: false,
             syncing_servers: false,
             loading_cached_catalog: false,
+            offline_servers: HashSet::new(),
             pending: None,
         }
     }

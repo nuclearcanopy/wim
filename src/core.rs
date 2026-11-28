@@ -4447,7 +4447,17 @@ pub fn notify_query_changed(
     if app.query.trim().is_empty() {
         return false;
     }
-    let clients = app.corpus.remote_clients();
+    // servers that are not answering are not asked: a query would
+    // just cost them a connect timeout per keystroke burst, and the
+    // settle window would burn waiting on a dead server. When none
+    // are left, the empty list hits the no-fire path below and
+    // `SearchSettle` settles at once: honest and quiet.
+    let clients = app
+        .corpus
+        .remote_clients()
+        .into_iter()
+        .filter(|client| !app.offline_servers.contains(client.base_url()))
+        .collect::<Vec<_>>();
     if clients.is_empty() {
         return false;
     }
