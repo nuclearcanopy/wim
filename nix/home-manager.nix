@@ -388,6 +388,18 @@ in
       '';
     };
 
+    habitAutoDownload = mkOption {
+      type = types.bool;
+      default = true;
+      description = ''
+        Whether listening habits alone can trigger automatic downloads:
+        a song played on `cacheDaysThreshold` distinct days is
+        downloaded and kept like any other cache entry. Off means only
+        `autoDownloadArtists` discographies and explicit downloads ever
+        land in the cache; plays are still counted.
+      '';
+    };
+
     mouse = mkOption {
       type = types.bool;
       default = true;
@@ -411,6 +423,7 @@ in
       album_art = cfg.albumArt;
       library_paths = cfg.libraryPaths;
       auto_download_artists = cfg.autoDownloadArtists;
+      habit_auto_download = cfg.habitAutoDownload;
       crossfade_enabled = cfg.crossfadeEnabled;
       crossfade_seconds = cfg.crossfadeSeconds;
       subtitles = {
