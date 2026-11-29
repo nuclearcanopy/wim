@@ -253,6 +253,13 @@ pub struct Config {
     /// downloads view.
     #[serde(default)]
     pub auto_download_artists: Vec<String>,
+    /// Whether listening habits alone may put a song in the cache:
+    /// played on `cache_days_threshold` distinct days and it downloads
+    /// (see `core::should_auto_download`). Off means only
+    /// `auto_download_artists` discographies and explicit downloads
+    /// ever land there; plays are still counted.
+    #[serde(default = "default_habit_auto_download")]
+    pub habit_auto_download: bool,
     /// Click to focus a pane or press a control, drag the scrubber,
     /// wheel to scroll a list. On by default, but still a switch:
     /// capture hands the terminal's own click-drag text selection to
@@ -313,6 +320,10 @@ impl Default for LyricsConfig {
 }
 
 fn default_mouse() -> bool {
+    true
+}
+
+fn default_habit_auto_download() -> bool {
     true
 }
 
@@ -723,6 +734,7 @@ impl Default for Config {
             offline_download_bitrate_kbps: default_offline_download_bitrate_kbps(),
             offline_download_format: default_offline_download_format(),
             auto_download_artists: Vec::new(),
+            habit_auto_download: default_habit_auto_download(),
             mouse: default_mouse(),
             reduced_motion: false,
         }
@@ -868,6 +880,7 @@ const KNOWN_KEYS: &[&str] = &[
     "offline_download_bitrate_kbps",
     "offline_download_format",
     "auto_download_artists",
+    "habit_auto_download",
     "mouse",
     "reduced_motion",
 ];
@@ -1204,6 +1217,19 @@ blur = nan
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     }
 
+    /// The master switch for the distinct-days heuristic: on by
+    /// default (the behavior every existing config has), and off means
+    /// no play count ever downloads anything on its own.
+    #[test]
+    fn habit_auto_download_defaults_on_and_can_be_turned_off() {
+        assert!(Config::default().habit_auto_download);
+        let defaults = validate("").unwrap();
+        assert!(defaults.cfg.habit_auto_download);
+        let loaded = validate("habit_auto_download = false\n").unwrap();
+        assert!(!loaded.cfg.habit_auto_download);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    }
+
     #[test]
     fn a_tight_storage_budget_adaptively_caps_the_lossy_download_bitrate() {
         let gib = 1024 * 1024 * 1024u64;
@@ -1321,6 +1347,7 @@ pasword = "x"
             offline_download_bitrate_kbps: 192,
             offline_download_format: "opus".into(),
             auto_download_artists: vec!["Bladee".into()],
+            habit_auto_download: true,
             mouse: true,
             reduced_motion: false,
         };

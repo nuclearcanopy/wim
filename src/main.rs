@@ -3342,6 +3342,7 @@ fn main() -> anyhow::Result<()> {
                         download_tx: &download_tx,
                         downloading: &mut downloading,
                         day_threshold: cfg.cache_days_threshold,
+                        habit_auto_download: cfg.habit_auto_download,
                         offline_download_bitrate_kbps: cfg
                             .effective_offline_download_bitrate_kbps(),
                         offline_download_format: &cfg.offline_download_format,
@@ -3772,6 +3773,7 @@ fn main() -> anyhow::Result<()> {
                         download_tx: &download_tx,
                         downloading: &mut downloading,
                         day_threshold: cfg.cache_days_threshold,
+                        habit_auto_download: cfg.habit_auto_download,
                         offline_download_bitrate_kbps: cfg
                             .effective_offline_download_bitrate_kbps(),
                         offline_download_format: &cfg.offline_download_format,
@@ -7126,6 +7128,7 @@ fn main() -> anyhow::Result<()> {
                                         download_tx: &download_tx,
                                         downloading: &mut downloading,
                                         day_threshold: cfg.cache_days_threshold,
+                                        habit_auto_download: cfg.habit_auto_download,
                                         offline_download_bitrate_kbps: cfg
                                             .effective_offline_download_bitrate_kbps(),
                                         offline_download_format: &cfg.offline_download_format,
@@ -7178,6 +7181,7 @@ fn main() -> anyhow::Result<()> {
                                     download_tx: &download_tx,
                                     downloading: &mut downloading,
                                     day_threshold: cfg.cache_days_threshold,
+                                    habit_auto_download: cfg.habit_auto_download,
                                     offline_download_bitrate_kbps: cfg
                                         .effective_offline_download_bitrate_kbps(),
                                     offline_download_format: &cfg.offline_download_format,
@@ -7614,6 +7618,7 @@ fn main() -> anyhow::Result<()> {
                             download_tx: &download_tx,
                             downloading: &mut downloading,
                             day_threshold: cfg.cache_days_threshold,
+                            habit_auto_download: cfg.habit_auto_download,
                             offline_download_bitrate_kbps: cfg
                                 .effective_offline_download_bitrate_kbps(),
                             offline_download_format: &cfg.offline_download_format,
@@ -7707,9 +7712,9 @@ mod download_policy_tests {
         // threshold, so it did.
         let mut idx = cache::CacheIndex::default();
         let days = idx.record_play("t1", "2026-03-01");
-        assert!(!should_auto_download(days, 2, false, false));
+        assert!(!should_auto_download(true, days, 2, false, false));
         let days = idx.record_play("t1", "2026-03-01");
-        assert!(!should_auto_download(days, 2, false, false));
+        assert!(!should_auto_download(true, days, 2, false, false));
     }
 
     #[test]
@@ -7717,7 +7722,7 @@ mod download_policy_tests {
         let mut idx = cache::CacheIndex::default();
         idx.record_play("t1", "2026-03-01");
         let days = idx.record_play("t1", "2026-03-02");
-        assert!(should_auto_download(days, 2, false, false));
+        assert!(should_auto_download(true, days, 2, false, false));
     }
 
     #[test]
@@ -7725,20 +7730,27 @@ mod download_policy_tests {
         let mut idx = cache::CacheIndex::default();
         idx.record_play("t1", "2026-03-01");
         let days = idx.record_play("t1", "2026-03-02");
-        assert!(!should_auto_download(days, 3, false, false));
+        assert!(!should_auto_download(true, days, 3, false, false));
         let days = idx.record_play("t1", "2026-03-03");
-        assert!(should_auto_download(days, 3, false, false));
+        assert!(should_auto_download(true, days, 3, false, false));
         // a threshold of 1 (or a nonsense 0) downloads on first play.
         let mut idx = cache::CacheIndex::default();
         let days = idx.record_play("t2", "2026-03-01");
-        assert!(should_auto_download(days, 1, false, false));
-        assert!(should_auto_download(days, 0, false, false));
+        assert!(should_auto_download(true, days, 1, false, false));
+        assert!(should_auto_download(true, days, 0, false, false));
+    }
+
+    /// The master switch: off means no day count, however high, ever
+    /// downloads anything on its own.
+    #[test]
+    fn with_habit_downloads_off_no_day_count_ever_downloads() {
+        assert!(!should_auto_download(false, 5, 1, false, false));
     }
 
     #[test]
     fn an_already_cached_or_in_flight_track_is_left_alone() {
-        assert!(!should_auto_download(5, 2, true, false));
-        assert!(!should_auto_download(5, 2, false, true));
+        assert!(!should_auto_download(true, 5, 2, true, false));
+        assert!(!should_auto_download(true, 5, 2, false, true));
     }
 
     #[test]

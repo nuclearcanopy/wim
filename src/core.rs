@@ -2006,6 +2006,10 @@ pub struct DownloadCtx<'a> {
     /// Distinct play days a track needs before it auto-downloads; see
     /// `config::Config::cache_days_threshold`.
     pub day_threshold: u32,
+    /// Whether the day-threshold heuristic may fire at all; see
+    /// `config::Config::habit_auto_download`. Off, plays are still
+    /// counted but never download on their own.
+    pub habit_auto_download: bool,
     pub offline_download_bitrate_kbps: u32,
     pub offline_download_format: &'a str,
     pub offline_cache_max_bytes: u64,
@@ -2249,14 +2253,17 @@ pub enum SelectStep {
 /// the policy itself is testable: `days_played` is the number of
 /// *distinct calendar days* the track has been played on, never the
 /// raw play count, which is what made pressing enter twice in one
-/// sitting download a track nobody asked to cache.
+/// sitting download a track nobody asked to cache. `habit_enabled`
+/// (`config::Config::habit_auto_download`) is the master switch: off,
+/// no count of days ever downloads anything.
 pub fn should_auto_download(
+    habit_enabled: bool,
     days_played: u32,
     day_threshold: u32,
     already_cached: bool,
     in_flight: bool,
 ) -> bool {
-    days_played >= day_threshold.max(1) && !already_cached && !in_flight
+    habit_enabled && days_played >= day_threshold.max(1) && !already_cached && !in_flight
 }
 /// Called every time a remote song actually starts playing (every
 /// track-change call site threads this through): records the play
@@ -2309,6 +2316,7 @@ pub fn note_playback_started(
         );
     }
     if !should_auto_download(
+        dctx.habit_auto_download,
         days,
         dctx.day_threshold,
         already_cached,
@@ -2514,6 +2522,7 @@ pub fn download_resolved(tracks: &[SearchItem], core: &mut CoreCtx) -> Downloade
         download_tx: core.download_tx,
         downloading: core.downloading,
         day_threshold: core.cfg.cache_days_threshold,
+        habit_auto_download: core.cfg.habit_auto_download,
         offline_download_bitrate_kbps: core.cfg.effective_offline_download_bitrate_kbps(),
         offline_download_format: &core.cfg.offline_download_format,
         offline_cache_max_bytes: core.cfg.offline_cache_max_bytes,
@@ -4276,6 +4285,7 @@ pub fn track_started(track: &SearchItem, core: &mut CoreCtx) -> Started {
         download_tx: core.download_tx,
         downloading: core.downloading,
         day_threshold: core.cfg.cache_days_threshold,
+        habit_auto_download: core.cfg.habit_auto_download,
         offline_download_bitrate_kbps: core.cfg.effective_offline_download_bitrate_kbps(),
         offline_download_format: &core.cfg.offline_download_format,
         offline_cache_max_bytes: core.cfg.offline_cache_max_bytes,
@@ -8332,6 +8342,7 @@ mod auto_download_wiring_tests {
                 download_tx: &h.tx,
                 downloading: &mut h.downloading,
                 day_threshold: 3,
+                habit_auto_download: true,
                 offline_download_bitrate_kbps: 192,
                 offline_download_format: "opus",
                 offline_cache_max_bytes: u64::MAX,
@@ -8346,6 +8357,32 @@ mod auto_download_wiring_tests {
             "the failure has to reach the user: {said:?}"
         );
         assert!(said.contains("read-only"), "and say why: {said:?}");
+    }
+
+    /// The habit switch: off means a play is counted but never
+    /// downloads, whatever the day count says. Only followed-artist
+    /// batches and explicit downloads land in the cache then.
+    #[test]
+    fn habit_downloads_off_means_no_play_ever_downloads() {
+        let mut h = Hooks::new();
+        {
+            let mut dctx = DownloadCtx {
+                cache: &h.cache,
+                download_tx: &h.tx,
+                downloading: &mut h.downloading,
+                habit_auto_download: false,
+                day_threshold: 1,
+                offline_download_bitrate_kbps: 192,
+                offline_download_format: "opus",
+                offline_cache_max_bytes: u64::MAX,
+                persist: persist_nowhere,
+            };
+            note_playback_started(&song("s1"), &mut dctx, &mut h.notifications);
+        }
+        assert!(
+            !h.downloading_now(),
+            "a play must not download when habit downloads are off"
+        );
     }
 
     fn song(id: &str) -> SearchItem {
@@ -8394,6 +8431,7 @@ mod auto_download_wiring_tests {
                 download_tx: &self.tx,
                 downloading: &mut self.downloading,
                 day_threshold,
+                habit_auto_download: true,
                 offline_download_bitrate_kbps: bitrate_kbps,
                 offline_download_format: format,
                 offline_cache_max_bytes: u64::MAX,
@@ -8511,6 +8549,7 @@ mod auto_download_wiring_tests {
                 download_tx: &h.tx,
                 downloading: &mut h.downloading,
                 day_threshold: 3,
+                habit_auto_download: true,
                 offline_download_bitrate_kbps: 192,
                 offline_download_format: "opus",
                 offline_cache_max_bytes: u64::MAX,
