@@ -211,10 +211,12 @@ wire (independent of tls).
 ## config: file-first, nix-declarative on top
 
 `src/config.rs` always reads a single toml file
-(`$XDG_CONFIG_HOME/wim/config.toml`). the planned home-manager module
-(see roadmap) doesn't introduce a second config path; it just *writes
-that same file* declaratively from nix options, so hand-edited and
-nix-managed config are indistinguishable to the app. credentials use a
+(`$XDG_CONFIG_HOME/wim/config.toml`). the home-manager module
+(`nix/home-manager.nix`, flake `homeManagerModules.default`) doesn't
+introduce a second config path; it just *writes that same file*
+declaratively from nix options (`mutableConfig = true` leaves it
+user-writable, seeded once and then owned by the app), so hand-edited
+and nix-managed config are indistinguishable to the app. credentials use a
 `password_file` option (a path, compatible with agenix) rather than an
 inline nix option value, since nix store paths are world-readable and a
 plaintext password embedded in a derivation would leak to every local

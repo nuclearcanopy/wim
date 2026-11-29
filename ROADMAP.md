@@ -306,6 +306,17 @@ layout. the actual design:
       opensubtitles). verified via a standalone `lib.evalModules`
       instantiation against fake home-manager options, not the full
       home-manager flake (much faster, same actual module code path).
+- [x] followed artists + offline pinning (`config.auto_download_artists`,
+      nix `programs.wim.autoDownloadArtists`): resolved by exact
+      artist name (case-insensitive) against every configured server
+      after each connect, discographies downloaded incrementally and
+      pinned against cache eviction (still counted against the offline
+      budget, just never swept). pinned tracks join the offline corpus,
+      so search and playback work with the server down.
+      `habit_auto_download` (`programs.wim.habitAutoDownload`, default
+      on) is the master switch for the distinct-days heuristic: off,
+      only followed artists and explicit downloads ever land in the
+      cache.
 
 ## maintainer review pass (first real human look at the rendered app)
 

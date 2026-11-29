@@ -116,6 +116,12 @@ The flake exports `homeManagerModules.default`. With the flake available as
       passwordFile = config.age.secrets.navidrome-password.path;
     }];
     # libraryPaths = [ "/home/me/Music" ];
+    # Whole discographies to download after each connect and pin
+    # against cache eviction:
+    autoDownloadArtists = [ "Bladee" "Ecco2k" ];
+    # Plays alone never auto-download then (off means only the list
+    # above and explicit downloads land in the cache):
+    habitAutoDownload = false;
   };
 }
 ```
