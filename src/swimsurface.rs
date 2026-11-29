@@ -324,7 +324,11 @@ impl Borrowed<'_> {
             format!("equalizer: {} · {} visualizer bands", on_off(cfg.eq_enabled), cfg.visualizer_bands),
             format!("crossfade: {} · {:.1}s", on_off(*core.crossfade_enabled), cfg.crossfade_seconds),
             format!("between tracks: {:.1}s", cfg.gap_seconds),
-            format!("offline cache: {} bytes · download after {} distinct days", cfg.offline_cache_max_bytes, cfg.cache_days_threshold),
+            if cfg.habit_auto_download {
+                format!("offline cache: {} bytes · download after {} distinct days", cfg.offline_cache_max_bytes, cfg.cache_days_threshold)
+            } else {
+                format!("offline cache: {} bytes · habit downloads off", cfg.offline_cache_max_bytes)
+            },
             format!("cache eviction: {} days", cfg.cache_eviction_days),
             format!("download quality: {} · {} kbps", cfg.offline_download_format, cfg.effective_offline_download_bitrate_kbps()),
             format!("scrobble: {:.0}% or {:.0}s", cfg.scrobble.threshold_percent, cfg.scrobble.threshold_seconds),

@@ -2977,7 +2977,14 @@ fn main() -> anyhow::Result<()> {
                     }
                     SettingsField::CrossfadeSeconds => format!("{:.1}s", cfg.crossfade_seconds),
                     SettingsField::CacheDaysThreshold => {
-                        format!("{} days played", cfg.cache_days_threshold)
+                        if cfg.habit_auto_download {
+                            format!("{} days played", cfg.cache_days_threshold)
+                        } else {
+                            format!(
+                                "{} days played (auto-download off)",
+                                cfg.cache_days_threshold
+                            )
+                        }
                     }
                     SettingsField::CacheEvictionDays => format!("{} days", cfg.cache_eviction_days),
                     SettingsField::OfflineCacheBudget => {
