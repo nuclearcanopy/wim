@@ -38,6 +38,15 @@
               for bin in wim shellswim; do
                 wrapProgram $out/bin/$bin --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.mpv ]}
               done
+
+              # Desktop entry + icon, so wim shows up in rofi/bemenu
+              # launchers and as a handler for audio/video files. Only
+              # wim gets one: shellswim is a command line, not something
+              # to pick out of a menu with no arguments.
+              install -Dm644 packaging/linux/wim.desktop \
+                $out/share/applications/wim.desktop
+              install -Dm644 packaging/linux/wim.svg \
+                $out/share/icons/hicolor/scalable/apps/wim.svg
             '';
 
             meta = {

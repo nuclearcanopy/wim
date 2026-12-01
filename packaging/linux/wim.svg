@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Monochrome on purpose: the ui has no hue anywhere (docs/raster.md),
+     and an icon is the one place a brand colour would normally creep in.
+     Paths only, no <text>: a glyph would render in whatever font the
+     icon theme's rasterizer happened to find, or in none. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <rect x="8" y="8" width="240" height="240" rx="40" fill="#000000" stroke="#ffffff" stroke-width="10"/>
+  <g fill="#ffffff">
+    <rect x="64" y="98" width="20" height="60" rx="10"/>
+    <rect x="100" y="68" width="20" height="120" rx="10"/>
+    <rect x="136" y="84" width="20" height="88" rx="10"/>
+    <rect x="172" y="58" width="20" height="140" rx="10"/>
+  </g>
+</svg>

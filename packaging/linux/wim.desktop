@@ -1,0 +1,24 @@
+[Desktop Entry]
+Type=Application
+Name=wim
+GenericName=Media Player
+Comment=Terminal omniplayer for music and video
+# %F, not %U: wim takes local music and video files and refuses a url
+# by name (cli::unplayable), so handing it one from a file manager
+# would only produce that refusal.
+Exec=wim %F
+TryExec=wim
+Icon=wim
+# A TUI: the launcher has to open a terminal for it. Launchers that
+# cannot (or are configured with a terminal that is not installed) will
+# start nothing, which is why ConsoleOnly is in Categories as well.
+Terminal=true
+Categories=AudioVideo;Audio;Video;Player;ConsoleOnly;
+Keywords=music;video;player;terminal;navidrome;subsonic;mpv;shellswim;
+# Every extension library::classify accepts, mapped to its shared-mime
+# name; desktop_entry_covers_every_playable_extension in src/library.rs
+# fails if the two drift.
+MimeType=audio/mpeg;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/x-opus+ogg;audio/mp4;audio/x-m4a;audio/wav;audio/x-wav;audio/aac;audio/x-ms-wma;video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;video/mp2t;
+# wim draws into the terminal the launcher spawned and never maps a
+# window of its own, so there is no startup-notification id to match.
+StartupNotify=false
