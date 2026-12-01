@@ -9,7 +9,8 @@ use wim::trace;
 use wim::ui::settings_menu::Field as SettingsField;
 use wim::{
     anim, app, browse, cache, config, coverart, eq, favorites, hit, keymap, library, listenbrainz,
-    lyrics, mpv, persistence, queues, search, shellsong, shellsong_host, suggest, term, ui,
+    lyrics, mpv, persistence, queues, search, shellsong, shellsong_host, statusfeed, suggest, term,
+    ui,
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -32,7 +33,7 @@ use wim::core::{
     fire_subtitle_fetch, front_resolved, go_to_previous, load_playlist, lyrics_path, lyrics_query,
     lyrics_remote, note_playback_started, notify_query_changed, op_done, op_fail, op_note,
     open_starred, playing_duration, print_listing, resolve_followed_artist, save_playback_state,
-    set_vid_for_item, shellsong_focus, spawn_background_search, start_session,
+    scrobble_metadata, set_vid_for_item, shellsong_focus, spawn_background_search, start_session,
     start_tracking_playback, suggestion_starred_keys, sweep_cache, toggle_star, track_started,
     BetweenTracks, CoreCtx, Dispatch, DownloadCtx, Drained, Drive, Intent, Pin,
     RemoteSearchOutcome, RemoteSearchQuery, Report, Resolution, ScrobbleState, SelectStep,
@@ -1501,6 +1502,12 @@ fn main() -> anyhow::Result<()> {
     for warning in config_warnings.into_iter().chain(keybind_warnings) {
         notifications.push(Severity::Alert, warning);
     }
+    // What is playing and the spectrum, on a unix socket, for a desktop shell
+    // to read; see `statusfeed`. Costs nothing until something connects.
+    let (mut status_feed, status_feed_warning) = statusfeed::StatusFeed::open();
+    if let Some(warning) = status_feed_warning {
+        notifications.push(Severity::Alert, warning);
+    }
     warn_low_quality_download(
         &cfg.offline_download_format,
         cfg.effective_offline_download_bitrate_kbps(),
@@ -2323,6 +2330,29 @@ fn main() -> anyhow::Result<()> {
             modal: hit::front(tiers),
             ..Default::default()
         };
+        // Published from the loop rather than from the draw, so a reader gets
+        // the bands whichever view is on screen, and from the same
+        // `Playback::spectrum` the visualizer paints: one analysis, two
+        // consumers. `publish` rate limits itself and returns at once when
+        // nothing is connected.
+        {
+            let meta = now_playing.as_ref().and_then(scrobble_metadata);
+            status_feed.publish(statusfeed::Frame {
+                playing: now_playing.is_some() && !playback.paused,
+                paused: playback.paused,
+                title: meta
+                    .as_ref()
+                    .map(|m| m.track_name.as_str())
+                    .or_else(|| now_playing.as_ref().map(|item| item.primary_name())),
+                artist: meta.as_ref().map(|m| m.artist_name.as_str()),
+                album: meta.as_ref().and_then(|m| m.release_name.as_deref()),
+                position_secs: playback.elapsed_secs,
+                duration_secs,
+                bands: playback
+                    .spectrum(cfg.visualizer_bands as usize)
+                    .unwrap_or(&[]),
+            });
+        }
         guard.terminal.draw(|f| {
             // reaped below from the frame's own cover sites, so the
             // mode-change clear only wipes art that was really painted.
