@@ -44,6 +44,7 @@ pub mod safenet;
 pub mod search;
 pub mod shellsong;
 pub mod shellsong_host;
+pub mod statusfeed;
 pub mod stremio;
 pub mod subsonic;
 pub mod subtitle_align;
