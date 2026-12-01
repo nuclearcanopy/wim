@@ -752,6 +752,104 @@ mod tests {
         assert_eq!(classify("txt"), None);
     }
 
+    /// The desktop entry claims the file types wim can open, and
+    /// `classify` is what actually decides. A type listed there and
+    /// refused here means a file manager hands wim a file it answers
+    /// with `cannot play`; an extension here and missing there means
+    /// wim is silently absent from that file's "open with" list.
+    ///
+    /// The mapping is spelled out rather than derived because there is
+    /// no mechanical route from an extension to its shared-mime name
+    /// (`m4a` is `audio/mp4`, `ts` is `video/mp2t`), and several
+    /// extensions have more than one name in circulation.
+    #[test]
+    fn desktop_entry_covers_every_playable_extension() {
+        // ext -> every mime name that may stand for it; at least one
+        // has to be in the entry.
+        let mimes: &[(&str, &[&str])] = &[
+            ("mp3", &["audio/mpeg"]),
+            ("flac", &["audio/flac", "audio/x-flac"]),
+            ("ogg", &["audio/ogg", "audio/x-vorbis+ogg"]),
+            ("opus", &["audio/x-opus+ogg", "audio/ogg"]),
+            ("m4a", &["audio/mp4", "audio/x-m4a"]),
+            ("wav", &["audio/wav", "audio/x-wav"]),
+            ("aac", &["audio/aac"]),
+            ("wma", &["audio/x-ms-wma"]),
+            ("mp4", &["video/mp4"]),
+            ("mkv", &["video/x-matroska"]),
+            ("webm", &["video/webm"]),
+            ("avi", &["video/x-msvideo"]),
+            ("mov", &["video/quicktime"]),
+            ("m4v", &["video/mp4", "video/x-m4v"]),
+            ("ts", &["video/mp2t"]),
+        ];
+
+        let entry = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/packaging/linux/wim.desktop"
+        ))
+        .expect("packaging/linux/wim.desktop");
+        let declared: HashSet<&str> = entry
+            .lines()
+            .find_map(|l| l.strip_prefix("MimeType="))
+            .expect("the entry declares MimeType")
+            .split(';')
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        for ext in MUSIC_EXTENSIONS.iter().chain(VIDEO_EXTENSIONS) {
+            let names = mimes
+                .iter()
+                .find(|(e, _)| e == ext)
+                .unwrap_or_else(|| panic!("no mime name known for .{ext}; add one here"))
+                .1;
+            assert!(
+                names.iter().any(|m| declared.contains(m)),
+                ".{ext} is playable but none of {names:?} is in the desktop entry"
+            );
+        }
+
+        // and nothing is claimed that would then be refused.
+        for mime in &declared {
+            let ext = mimes
+                .iter()
+                .find(|(_, names)| names.contains(mime))
+                .unwrap_or_else(|| panic!("{mime} is claimed by the desktop entry but unmapped"))
+                .0;
+            assert!(
+                classify(ext).is_some(),
+                "{mime} is claimed by the desktop entry but .{ext} is not playable"
+            );
+        }
+    }
+
+    /// `Exec` is what a launcher runs, and a TUI that a launcher
+    /// starts without a terminal draws into nothing and exits.
+    #[test]
+    fn desktop_entry_runs_wim_in_a_terminal() {
+        let entry = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/packaging/linux/wim.desktop"
+        ))
+        .expect("packaging/linux/wim.desktop");
+        for needed in [
+            "Type=Application",
+            "Name=wim",
+            // %F, not %U: a url is refused by name (cli::unplayable).
+            "Exec=wim %F",
+            "TryExec=wim",
+            "Terminal=true",
+            // matches the basename installed under
+            // share/icons/hicolor/scalable/apps.
+            "Icon=wim",
+        ] {
+            assert!(
+                entry.lines().any(|l| l == needed),
+                "the desktop entry must have {needed:?}"
+            );
+        }
+    }
+
     #[test]
     fn filename_title_strips_extension() {
         let p = Path::new("/music/Artist/Album/01 - Song Title.flac");
