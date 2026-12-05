@@ -594,6 +594,10 @@ pub fn fetch_navidrome_catalog(
         .map(|e| cache_warning_for(&nav.url, &e))
         .into_iter()
         .collect();
+    // tracklists the ui learned since the last pass, then whatever
+    // albums still have none; best effort, the next pass retries.
+    let _ = crate::tracklists::global().flush();
+    spawn_tracklist_prefill(&client, &albums);
     Ok(FetchedCatalog {
         client,
         artists,
@@ -601,6 +605,42 @@ pub fn fetch_navidrome_catalog(
         playlists,
         warnings,
     })
+}
+
+/// Albums whose tracklist one prefill pass fetches at most, so a huge
+/// library fills over several syncs instead of one burst.
+const TRACKLIST_PREFILL_PER_PASS: usize = 500;
+/// Albums fetched between flushes of one prefill pass.
+const TRACKLIST_PREFILL_CHUNK: usize = 50;
+
+/// Fetches, off thread, the tracklist of every album `tracklists` has
+/// none for yet, so any album lists its whole tracklist offline. One
+/// pass at a time: a sync landing while one runs leaves it alone.
+fn spawn_tracklist_prefill(client: &Arc<subsonic::Client>, albums: &[subsonic::Album]) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    let store = crate::tracklists::global();
+    let key = crate::tracklists::key(client.base_url(), client.username());
+    let all: Vec<&str> = albums.iter().map(|a| a.id.as_str()).collect();
+    let ids: Vec<String> = store
+        .missing(&key, &all)
+        .into_iter()
+        .take(TRACKLIST_PREFILL_PER_PASS)
+        .map(str::to_string)
+        .collect();
+    if ids.is_empty() || RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let client = client.clone();
+    thread::spawn(move || {
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        // flushed per chunk, so quitting mid-pass keeps what landed.
+        for chunk in refs.chunks(TRACKLIST_PREFILL_CHUNK) {
+            client.prefill_tracklists(chunk);
+            let _ = store.flush();
+        }
+        RUNNING.store(false, Ordering::SeqCst);
+    });
 }
 
 /// One wording for the one failure, so the sync path and the

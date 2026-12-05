@@ -739,19 +739,39 @@ impl Client {
     /// view when you open one.
     pub fn get_album(&self, album_id: &str) -> anyhow::Result<AlbumDetails> {
         let v = self.get_cached("getAlbum", &[("id", album_id)])?;
+        Ok(self.album_answer(album_id, &v))
+    }
+
+    /// `getAlbum` bypassing the navigation cache, for the background
+    /// tracklist prefill: hundreds of albums nobody opened must not
+    /// evict the answers the ui is reading.
+    fn get_album_uncached(&self, album_id: &str) -> anyhow::Result<AlbumDetails> {
+        let v = self.get("getAlbum", &[("id", album_id)])?;
+        Ok(self.album_answer(album_id, &v))
+    }
+
+    /// One `getAlbum` answer parsed, with its tracklist persisted so
+    /// the album still lists offline (see `tracklists`).
+    fn album_answer(&self, album_id: &str, v: &serde_json::Value) -> AlbumDetails {
         let album = v.get("album");
         // the album object itself carries `artistId`, and this is the
         // one endpoint that reports it for an album opened by id.
         if let Some(artist_id) = album.and_then(|a| id_field(a, "artistId")) {
             self.remember_album_artist(album_id, artist_id);
         }
-        Ok(AlbumDetails {
+        let songs = self.song_rows(album.and_then(|a| a.get("song")));
+        crate::tracklists::global().record(
+            &crate::tracklists::key(self.base_url(), self.username()),
+            album_id,
+            &songs,
+        );
+        AlbumDetails {
             year: album
                 .and_then(|a| a.get("year"))
                 .and_then(|y| y.as_u64())
                 .map(|y| y as u32),
-            songs: self.song_rows(album.and_then(|a| a.get("song"))),
-        })
+            songs,
+        }
     }
 
     /// Every album credited to this artist (ID3 browsing), for the
@@ -1043,6 +1063,24 @@ impl Client {
     /// connections. Workers pull from a shared counter rather than
     /// striping a fixed slice each, since album sizes vary a lot.
     pub fn album_details(&self, album_ids: &[&str]) -> Vec<Option<AlbumDetails>> {
+        self.fan_out_albums(album_ids, &|id| self.get_album(id).ok())
+    }
+
+    /// Fetches the tracklist of every album in `album_ids` through the
+    /// same bounded pool, uncached, recording each into `tracklists`.
+    /// Returns how many answered.
+    pub fn prefill_tracklists(&self, album_ids: &[&str]) -> usize {
+        self.fan_out_albums(album_ids, &|id| self.get_album_uncached(id).ok())
+            .iter()
+            .flatten()
+            .count()
+    }
+
+    fn fan_out_albums(
+        &self,
+        album_ids: &[&str],
+        fetch: &(dyn Fn(&str) -> Option<AlbumDetails> + Sync),
+    ) -> Vec<Option<AlbumDetails>> {
         let workers = ALBUM_FETCH_CONCURRENCY.min(album_ids.len());
         if workers == 0 {
             return Vec::new();
@@ -1059,7 +1097,7 @@ impl Client {
                             let Some(id) = album_ids.get(index) else {
                                 return mine;
                             };
-                            if let Ok(details) = self.get_album(id) {
+                            if let Some(details) = fetch(id) {
                                 mine.push((index, details));
                             }
                         }
