@@ -7149,6 +7149,17 @@ fn main() -> anyhow::Result<()> {
                             // whole list: a filtered artist page used
                             // to play the unfiltered tail instead.
                             let session = browse_session(bv);
+                            if session.is_empty()
+                                && bv
+                                    .tracks
+                                    .get(bv.selected)
+                                    .is_some_and(|t| bv.is_unavailable(t))
+                            {
+                                notifications.push(
+                                    Severity::Info,
+                                    "not downloaded, and the server is unreachable",
+                                );
+                            }
                             if let Some(first) = session.first().cloned() {
                                 let interrupted = play_queue.current().cloned();
                                 let (s, played) = load_playlist(
@@ -7875,6 +7886,23 @@ mod shellsong_wiring_tests {
         let session = browse_session(&bv);
         assert_eq!(session.len(), 1);
         assert_eq!(session[0].primary_name(), "song 3");
+    }
+
+    #[test]
+    fn a_browse_session_never_plays_a_grayed_out_row() {
+        let mut bv = test_view(test_songs(4));
+        let id = |n: usize| match &bv.tracks[n] {
+            SearchItem::Song { id, .. } => id.clone(),
+            _ => unreachable!(),
+        };
+        bv.unavailable = [id(0), id(2)].into_iter().collect();
+        assert!(browse_session(&bv).is_empty(), "the row under the cursor");
+        bv.selected = 1;
+        let session = browse_session(&bv);
+        assert_eq!(
+            session.iter().map(|t| t.primary_name()).collect::<Vec<_>>(),
+            ["song 1", "song 3"],
+        );
     }
 
     #[test]

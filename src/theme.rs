@@ -142,6 +142,9 @@ pub fn lerp(from: f32, to: f32, t: f32) -> f32 {
 }
 
 pub const NEAR_BLACK: f32 = 0.08;
+/// Rows that cannot be acted on right now (an undownloaded track with
+/// the server unreachable): readable, but clearly below `DIM`.
+pub const FAINT: f32 = 0.2;
 pub const DIM: f32 = 0.35;
 pub const MID: f32 = 0.55;
 pub const BRIGHT: f32 = 0.78;

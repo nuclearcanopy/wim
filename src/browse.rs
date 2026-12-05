@@ -9,6 +9,7 @@
 //! fetches report back over a channel the main loop drains. See
 //! docs/async-open.md for the stale-reply rules.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -277,6 +278,10 @@ pub struct BrowseView {
     /// than "(no tracks)", which is a lie while the answer is still on
     /// its way.
     pub loading: bool,
+    /// Song ids listed only from the offline tracklist cache (see
+    /// `tracklists`) whose file is not on disk: drawn grayed out and
+    /// never played, since the server they need is unreachable.
+    pub unavailable: HashSet<String>,
 }
 
 /// What a pane shows in place of rows: still fetching, filtered down
@@ -376,7 +381,13 @@ impl BrowseView {
             filtering: false,
             show_track_artist: false,
             loading: true,
+            unavailable: HashSet::new(),
         }
+    }
+
+    /// Whether `track` is a grayed-out row that cannot play right now.
+    pub fn is_unavailable(&self, track: &SearchItem) -> bool {
+        song_id(track).is_some_and(|id| self.unavailable.contains(id))
     }
 
     /// A stable name for whatever `art` this view holds, for the
@@ -607,6 +618,9 @@ pub struct Fallback {
     /// Artist pages only: what the ALBUMS column lists.
     pub albums: Vec<SearchItem>,
     pub tracks: Vec<SearchItem>,
+    /// Which of `tracks` are listed but not on disk; see
+    /// `BrowseView::unavailable`.
+    pub unavailable: HashSet<String>,
 }
 
 impl Fallback {
@@ -615,11 +629,51 @@ impl Fallback {
     /// see `Corpus::songs_of_artist`/`songs_of_album`), so the offline
     /// list is the live list. A song is only a stand-in while its file
     /// is really on disk (`CacheIndex::cached_path`).
+    ///
+    /// An album whose tracklist is cached (`tracklists`) lists all of
+    /// it instead, with what is not on disk marked unavailable, so the
+    /// album reads as the album rather than as its downloaded subset.
     pub fn for_item(item: &SearchItem, corpus: &Corpus, index: &CacheIndex) -> Self {
+        Self::for_item_in(item, corpus, index, crate::tracklists::global())
+    }
+
+    pub fn for_item_in(
+        item: &SearchItem,
+        corpus: &Corpus,
+        index: &CacheIndex,
+        lists: &crate::tracklists::Store,
+    ) -> Self {
         let downloaded = |song: &SearchItem| match song {
             SearchItem::Song { id, .. } => index.cached_path(id).is_some(),
             _ => false,
         };
+        if let SearchItem::Album { id, client, .. } = item {
+            let key = crate::tracklists::key(client.base_url(), client.username());
+            if let Some(list) = lists.get(&key, id) {
+                let tracks: Vec<SearchItem> = list
+                    .tracks
+                    .into_iter()
+                    .map(|t| SearchItem::Song {
+                        id: t.id,
+                        title: t.title,
+                        artist: t.artist,
+                        album: list.album.clone(),
+                        client: client.clone(),
+                    })
+                    .collect();
+                let unavailable = tracks
+                    .iter()
+                    .filter(|t| !downloaded(t))
+                    .filter_map(song_id)
+                    .map(str::to_string)
+                    .collect();
+                return Fallback {
+                    tracks,
+                    unavailable,
+                    ..Fallback::default()
+                };
+            }
+        }
         match item {
             SearchItem::Album { name, artist, .. } => Fallback {
                 tracks: corpus
@@ -636,6 +690,7 @@ impl Fallback {
                     .into_iter()
                     .filter(downloaded)
                     .collect(),
+                ..Fallback::default()
             },
             _ => Fallback::default(),
         }
@@ -791,6 +846,7 @@ impl Loader {
     fn apply_fallback(&mut self, view: &mut BrowseView) {
         let fallback = self.fallback.take().unwrap_or_default();
         if view.tracks.is_empty() && !fallback.tracks.is_empty() {
+            view.unavailable = fallback.unavailable;
             view.set_tracks(fallback.tracks);
         }
         if view.is_artist && view.albums.is_empty() {
@@ -1165,6 +1221,7 @@ pub mod fixtures {
             filtering: false,
             show_track_artist: false,
             loading: false,
+            unavailable: HashSet::new(),
         }
     }
 }
@@ -1988,9 +2045,65 @@ pub(crate) mod tests {
         corpus.add_song(song("x1", "four", "Ecco2k", "Cold Visions"));
         let index = downloaded(&dir, &["a1", "x1"]);
 
-        let fallback = Fallback::for_item(&album_item("Cold Visions", "Bladee"), &corpus, &index);
+        let fallback = Fallback::for_item_in(
+            &album_item("Cold Visions", "Bladee"),
+            &corpus,
+            &index,
+            &crate::tracklists::Store::in_dir(None),
+        );
         assert_eq!(names(&fallback.tracks), ["one"], "{:?}", fallback.tracks);
         assert!(fallback.albums.is_empty(), "an album page lists no albums");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// With its tracklist cached, an album opened offline lists every
+    /// track in album order, the ones not on disk marked unavailable,
+    /// even when only one of them is downloaded.
+    #[test]
+    fn a_cached_tracklist_lists_the_whole_album_offline() {
+        let dir = std::env::temp_dir().join(format!("wim-fallback-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let album = album_item("Spiderr", "Bladee");
+        let lists = crate::tracklists::Store::in_dir(None);
+        let client = test_client();
+        let track = |id: &str, title: &str| crate::subsonic::Song {
+            id: id.into(),
+            title: title.into(),
+            artist: "Bladee".into(),
+            album: "Spiderr".into(),
+            duration: None,
+            genres: Vec::new(),
+        };
+        lists.record(
+            &crate::tracklists::key(client.base_url(), client.username()),
+            "al-Spiderr",
+            &[
+                track("t1", "HAHAH"),
+                track("t2", "Decay"),
+                track("t3", "Tarantula"),
+            ],
+        );
+        let index = downloaded(&dir, &["t2"]);
+
+        let fallback = Fallback::for_item_in(&album, &Corpus::new(), &index, &lists);
+        assert_eq!(names(&fallback.tracks), ["HAHAH", "Decay", "Tarantula"]);
+        assert_eq!(
+            fallback.unavailable,
+            HashSet::from(["t1".to_string(), "t3".to_string()])
+        );
+
+        let mut loader = Loader::default();
+        let mut view = Some(loader.begin(&album).unwrap());
+        loader.fallback = Some(fallback);
+        loader.deliver(
+            loader.generation(),
+            Load::Failed("offline".into()),
+            &mut view,
+        );
+        let view = view.unwrap();
+        assert_eq!(view.tracks.len(), 3);
+        assert!(view.is_unavailable(&view.tracks[0]));
+        assert!(!view.is_unavailable(&view.tracks[1]));
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -2043,6 +2156,7 @@ pub(crate) mod tests {
         loader.fallback = Some(Fallback {
             albums: Vec::new(),
             tracks: songs_named(&["cached one", "cached two"]),
+            ..Fallback::default()
         });
         loader.deliver(
             loader.generation(),
@@ -2063,6 +2177,7 @@ pub(crate) mod tests {
         loader.fallback = Some(Fallback {
             albums: Vec::new(),
             tracks: songs_named(&["cached one"]),
+            ..Fallback::default()
         });
         let gen = loader.generation();
         loader.deliver(
@@ -2087,6 +2202,7 @@ pub(crate) mod tests {
         loader.fallback = Some(Fallback {
             albums: Vec::new(),
             tracks: songs_named(&["cached one"]),
+            ..Fallback::default()
         });
         let gen = loader.generation();
         loader.deliver(
@@ -2111,6 +2227,7 @@ pub(crate) mod tests {
         loader.fallback = Some(Fallback {
             albums: Vec::new(),
             tracks: songs_named(&["cached one"]),
+            ..Fallback::default()
         });
         let gen = loader.generation();
         loader.deliver(gen, Load::Done, &mut view);
@@ -2132,6 +2249,7 @@ pub(crate) mod tests {
         loader.fallback = Some(Fallback {
             albums: Vec::new(),
             tracks: songs_named(&["cached one"]),
+            ..Fallback::default()
         });
         loader.invalidate();
         // a reply tagged with the generation `invalidate` just handed
@@ -2149,6 +2267,7 @@ pub(crate) mod tests {
         loader.fallback = Some(Fallback {
             albums: vec![album_item("one", "artist"), album_item("two", "artist")],
             tracks: songs_named(&["cached one"]),
+            ..Fallback::default()
         });
         loader.deliver(
             loader.generation(),

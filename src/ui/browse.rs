@@ -9,7 +9,7 @@ use crate::anim;
 use crate::browse::{ArtMode, BrowseView};
 use crate::favorites::Favorites;
 use crate::search::SearchItem;
-use crate::theme::{shade, BRIGHT, DIM, NEAR_BLACK, NEAR_WHITE};
+use crate::theme::{shade, BRIGHT, DIM, FAINT, NEAR_BLACK, NEAR_WHITE};
 use crate::ui::albumart::CachedArt;
 use crate::ui::header::draw_header;
 use crate::ui::results_list::{draw_header_row, fill_row_bg};
@@ -411,6 +411,7 @@ impl Widget for BrowseListView<'_> {
             self.favorites,
             self.remote_starred,
             self.pinned,
+            &self.view.unavailable,
         );
     }
 }
@@ -477,6 +478,7 @@ impl BrowseListView<'_> {
             self.favorites,
             self.remote_starred,
             self.pinned,
+            &self.view.unavailable,
         );
     }
 }
@@ -675,6 +677,7 @@ fn draw_track_list(
     favorites: &Favorites,
     remote_starred: &HashSet<String>,
     pinned: &HashSet<String>,
+    unavailable: &HashSet<String>,
 ) {
     // same clamp-to-selection scroll as ResultsList: a long album
     // shouldn't be unreachable past the bottom of the pane.
@@ -721,7 +724,11 @@ fn draw_track_list(
             list,
             area.y + row as u16,
             &text,
-            if is_selected && focused {
+            // not on disk with the server unreachable: grayed out,
+            // a shade under the dim rows, even under the cursor.
+            if matches!(track, SearchItem::Song { id, .. } if unavailable.contains(id)) {
+                shade(FAINT)
+            } else if is_selected && focused {
                 shade(BRIGHT)
             } else {
                 shade(DIM)
@@ -1092,6 +1099,7 @@ mod tests {
             filtering: false,
             show_track_artist: false,
             loading: false,
+            unavailable: HashSet::new(),
         }
     }
 

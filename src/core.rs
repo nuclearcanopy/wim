@@ -2085,12 +2085,24 @@ pub enum Dispatch {
 /// filtered artist page used to play the unfiltered tail). Shared by
 /// the browse view's own enter and shellsong's `go()`, so the two
 /// cannot pick different tracks.
+///
+/// Grayed-out rows (`BrowseView::unavailable`) never play: one under
+/// the cursor is an empty session, and later ones are skipped.
 pub fn browse_session(bv: &browse::BrowseView) -> Vec<SearchItem> {
     let visible = bv.visible_track_indices();
     let from = visible.iter().position(|&i| i == bv.selected).unwrap_or(0);
+    if visible
+        .get(from)
+        .and_then(|&i| bv.tracks.get(i))
+        .is_some_and(|t| bv.is_unavailable(t))
+    {
+        return Vec::new();
+    }
     visible[from..]
         .iter()
-        .filter_map(|&i| bv.tracks.get(i).cloned())
+        .filter_map(|&i| bv.tracks.get(i))
+        .filter(|t| !bv.is_unavailable(t))
+        .cloned()
         .collect()
 }
 /// `main::Focus` is the host's, `shellsong::Focus` the language's
