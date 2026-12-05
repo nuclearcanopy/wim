@@ -63,6 +63,18 @@ pub enum Category {
 }
 
 impl Category {
+    /// Which category an exact score tie goes to first (lower wins);
+    /// see `rank_order`.
+    fn tie_rank(self) -> u8 {
+        match self {
+            Category::Artists => 0,
+            Category::Albums => 1,
+            Category::Playlists => 2,
+            Category::Songs => 3,
+            Category::Videos => 4,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Category::Artists => "ARTISTS",
@@ -1448,7 +1460,13 @@ fn rank_order(items: &[Entry], mut scored: Vec<Scored>) -> (Vec<u32>, Vec<(usize
     let category = |at: u32| items[at as usize].item.category();
     let threshold = (top_score as f64 * WEAK_MATCH_CUTOFF_FRACTION).round() as u32;
     scored.retain(|c| c.score >= threshold);
-    scored.sort_by_key(|c| std::cmp::Reverse(c.score));
+    // an exact tie goes to the broader entity, not to load order:
+    // every row holding the word "bladee" scores the same, and the
+    // downloaded songs are merged before the cached catalog lands, so
+    // corpus order alone put two hundred songs above the artist and
+    // its albums. Within one category the key is equal, so the stable
+    // sort still keeps corpus order there.
+    scored.sort_by_key(|c| (std::cmp::Reverse(c.score), category(c.at).tie_rank()));
 
     // group same-category items together (section headers in the
     // results list), but order the groups themselves by each
@@ -1464,6 +1482,17 @@ fn rank_order(items: &[Entry], mut scored: Vec<Scored>) -> (Vec<u32>, Vec<(usize
         let cat = category(c.at);
         if !group_order.contains(&cat) {
             group_order.push(cat);
+        }
+    }
+    // one fixed exception: albums always come before songs. a name
+    // search is for browsing what someone released, and a downloaded
+    // discography of loose tracks otherwise buries every album under
+    // a hundred song rows that each score a hair higher.
+    let at = |cat| group_order.iter().position(|c| *c == cat);
+    if let (Some(songs), Some(albums)) = (at(Category::Songs), at(Category::Albums)) {
+        if albums > songs {
+            group_order.remove(albums);
+            group_order.insert(songs, Category::Albums);
         }
     }
     let mut out = Vec::with_capacity(scored.len());
@@ -2531,41 +2560,41 @@ mod tests {
     /// it prints.
     #[rustfmt::skip]
     const PINNED: [(&str, usize, u64); 38] = [
-        ("blde", 485, 0xda38_f4b1_7cf9_c977),
+        ("blde", 485, 0x65eb_113b_1efd_cf5d),
         ("averyveryverylongsinglewordtitlethatoverflowsthebukcet", 0, 0xcbf2_9ce4_8422_2325),
         ("averyveryverylongsinglewordtitlethatoverflowsthebucket", 0, 0xcbf2_9ce4_8422_2325),
-        ("xidnighy", 354, 0x304c_09f0_ed6e_ea13),
-        ("obedixnz", 315, 0xdfad_bcd4_8e6c_8b68),
-        ("balde", 387, 0x385d_1bdd_4dd7_c7df),
-        ("clod", 474, 0x6a83_5d47_2ec9_e1c0),
-        ("obedeint", 129, 0xb3b3_8077_be08_5dce),
-        ("icedacnre", 73, 0xd229_2d69_866b_4280),
-        ("b", 1094, 0xb7e9_d075_2c60_f452),
-        ("bl", 867, 0xba5b_70fc_7a23_c14b),
-        ("bla", 717, 0x2eda_b913_f7b3_caf4),
-        ("blad", 501, 0xf650_49a4_b2d9_cccf),
-        ("blade", 447, 0x162c_be8f_180a_1ccd),
-        ("bladee", 271, 0xebb4_3859_f29c_f61c),
-        ("blade runner", 45, 0x6ca9_aefc_081d_eb25),
+        ("xidnighy", 354, 0xbd8a_e6c4_ae07_62a3),
+        ("obedixnz", 315, 0x030e_45a0_9a9e_0900),
+        ("balde", 387, 0xb8ab_e96c_1b59_4a05),
+        ("clod", 474, 0xe4ce_0af0_89de_da74),
+        ("obedeint", 129, 0x570c_8828_1c09_4cb6),
+        ("icedacnre", 73, 0x9377_3f2b_e0e5_871c),
+        ("b", 1094, 0xdcee_ba61_5cef_7996),
+        ("bl", 867, 0x7454_5dc0_5d29_f3f9),
+        ("bla", 717, 0x1681_ce31_ab8e_2980),
+        ("blad", 501, 0x8e7a_e8c3_6daa_81cf),
+        ("blade", 447, 0x117e_ce07_c04f_a24d),
+        ("bladee", 271, 0x38d9_d39f_c150_2baa),
+        ("blade runner", 45, 0x9633_d917_e213_6819),
         ("blade runner blues", 17, 0xce83_cec8_ffab_bee6),
-        ("cold visions", 72, 0xad50_0026_04f9_a4a2),
-        ("crest", 460, 0x7bc1_6525_b793_7c6d),
-        ("icedancer", 333, 0x0ee3_890c_975c_e108),
-        ("obedient", 315, 0xdfad_bcd4_8e6c_8b68),
-        ("ob", 315, 0xdfad_bcd4_8e6c_8b68),
-        ("obe", 316, 0xb7fa_9087_3781_aa47),
-        ("god", 211, 0xde03_7bfb_b2cc_a968),
-        ("gods", 82, 0xddec_aa68_23ad_5921),
-        ("brainm", 30, 0xce74_4cdb_c837_b406),
-        ("brainmi", 27, 0x2e81_9569_db6b_55c3),
+        ("cold visions", 72, 0x6e50_5290_f540_9cbc),
+        ("crest", 460, 0xee2e_c00c_2332_235f),
+        ("icedancer", 333, 0x0a9a_5eae_06ed_affa),
+        ("obedient", 315, 0x030e_45a0_9a9e_0900),
+        ("ob", 315, 0x030e_45a0_9a9e_0900),
+        ("obe", 316, 0x67fb_8479_d988_2659),
+        ("god", 211, 0xc288_c148_ebbc_9248),
+        ("gods", 82, 0x7cca_50f0_4f77_d56f),
+        ("brainm", 30, 0x863a_8dd6_6154_ed38),
+        ("brainmi", 27, 0xdf7d_4ec3_0564_fcb7),
         ("brainmir", 12, 0xf9e9_71d8_1237_8cc6),
         ("qqqxzz", 0, 0xcbf2_9ce4_8422_2325),
-        ("BLADE", 307, 0xf8a9_24ad_cde1_23c5),
+        ("BLADE", 307, 0x43ee_f370_cc23_6bf5),
         ("Blade Runner", 0, 0xcbf2_9ce4_8422_2325),
-        ("mIdNiGhT", 354, 0x304c_09f0_ed6e_ea13),
-        ("^blade", 63, 0x27a1_0f63_2322_5e0b),
-        ("blade$", 68, 0x3877_9407_b137_8259),
-        ("'blade", 307, 0xf8a9_24ad_cde1_23c5),
+        ("mIdNiGhT", 354, 0xbd8a_e6c4_ae07_62a3),
+        ("^blade", 63, 0x15b1_c8a3_0c10_21bb),
+        ("blade$", 68, 0xce1c_3026_31a2_37d9),
+        ("'blade", 307, 0x43ee_f370_cc23_6bf5),
         // was (307, 0xf8a9_24ad_cde1_23c5), byte-identical to
         // `'blade`'s row above, which is what "nucleo ignores
         // negation" looked like from here. now 0: the exclusion is
@@ -2578,7 +2607,7 @@ mod tests {
         // matching. nucleo normalizes the haystack but not the
         // pattern, and not Latin Extended-B either way; see
         // `fold_diacritics`. the only row this changed, of 38.
-        ("bl\u{e0}d\u{e9}", 447, 0x162c_be8f_180a_1ccd),
+        ("bl\u{e0}d\u{e9}", 447, 0x117e_ce07_c04f_a24d),
     ];
 
     /// Membership and order are the product; speed is not allowed to
@@ -2856,6 +2885,86 @@ mod tests {
         );
         c.drop_local();
         assert!(ranking.group_boundaries(&c).is_empty());
+    }
+
+    /// The offline-discography bug: downloaded songs are merged before
+    /// the cached catalog lands, every row holding the exact word ties,
+    /// and ties used to fall to corpus order, so two hundred songs sat
+    /// above the artist and its albums.
+    #[test]
+    fn songs_loaded_first_do_not_bury_the_artist_and_albums() {
+        let client = test_client();
+        let mut c = Corpus::new();
+        for n in 0..5 {
+            c.add_song(SearchItem::Song {
+                id: format!("s{n}"),
+                title: format!("Track {n}"),
+                artist: "Bladee".into(),
+                album: "Spiderr".into(),
+                client: client.clone(),
+            });
+        }
+        c.add_subsonic_search_result(
+            SubsonicSearchResult {
+                artists: vec![Artist {
+                    id: "ar-bladee".into(),
+                    name: "Bladee".into(),
+                }],
+                albums: vec![Album {
+                    id: "al-spiderr".into(),
+                    name: "Spiderr".into(),
+                    artist: "Bladee".into(),
+                }],
+                songs: Vec::new(),
+            },
+            &client,
+        );
+        let ranking = c.rank("bladee");
+        let cats: Vec<Category> = ranking.group_boundaries(&c).iter().map(|b| b.1).collect();
+        assert_eq!(cats, [Category::Artists, Category::Albums, Category::Songs]);
+    }
+
+    /// Albums lead songs even when a song outscores every album.
+    #[test]
+    fn albums_come_before_songs_even_when_songs_score_higher() {
+        let client = test_client();
+        let mut c = Corpus::new();
+        c.add_subsonic_search_result(
+            SubsonicSearchResult {
+                artists: Vec::new(),
+                albums: vec![Album {
+                    id: "al-bluest".into(),
+                    name: "Oblue".into(),
+                    artist: "Someone".into(),
+                }],
+                songs: vec![Song {
+                    id: "s-blue".into(),
+                    title: "Blue".into(),
+                    artist: "Someone".into(),
+                    album: "Loose".into(),
+                    duration: None,
+                    genres: Vec::new(),
+                }],
+            },
+            &client,
+        );
+        let scores: Vec<(Category, u32)> = {
+            let needle = Needle::new("blue");
+            let mut scratch = Scratch::default();
+            score_chunk(&c.items, 0, &needle, &mut scratch)
+                .into_iter()
+                .map(|s| (c.items[s.at as usize].item.category(), s.score))
+                .collect()
+        };
+        let song = scores.iter().find(|s| s.0 == Category::Songs).unwrap().1;
+        let album = scores.iter().find(|s| s.0 == Category::Albums).unwrap().1;
+        assert!(
+            song > album,
+            "fixture must have the song outscore the album: {scores:?}"
+        );
+        let ranking = c.rank("blue");
+        let cats: Vec<Category> = ranking.group_boundaries(&c).iter().map(|b| b.1).collect();
+        assert_eq!(cats, [Category::Albums, Category::Songs]);
     }
 
     /// The per-chunk base arithmetic, stated directly.
