@@ -347,7 +347,7 @@ fn download_one(
         loop {
             let suffix = REPLACEMENT_PATH_ID.fetch_add(1, Ordering::Relaxed);
             let candidate = parent.join(format!("{stem}-{suffix}{media_ext}.zst"));
-            if !candidate.exists() && !candidate.with_extension("zst.part").exists() {
+            if !candidate.exists() {
                 dest = candidate;
                 break;
             }
@@ -358,8 +358,11 @@ fn download_one(
     }
     // downloads into a `.part` sibling first so a half-finished
     // transfer (app killed mid-download) never looks like a valid
-    // cached file to `CacheIndex::cached_path`'s is_file() check.
-    let part_path = dest.with_extension(format!("{ext}.part"));
+    // cached file to `CacheIndex::cached_path`'s is_file() check. Unique
+    // per attempt: a stub a killed wim left behind must not block this
+    // track forever (`create_new` would answer EEXIST); startup sweeps it.
+    let part_path =
+        cache::transfer_part_path(&dest, REPLACEMENT_PATH_ID.fetch_add(1, Ordering::Relaxed));
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1153,6 +1156,22 @@ mod tests {
             "opened {} connections for 20 tracks",
             server.connections()
         );
+    }
+
+    /// A killed wim left `<track>.part` behind, and every later download
+    /// of that track failed with "File exists (os error 17)".
+    #[test]
+    fn a_stub_left_by_a_killed_run_does_not_block_the_track() {
+        let server = ByteServer::start(Mode::Body(4096));
+        let dir = TempDir::new("stale-part");
+        for stub in ["t0.mp3.zst.part", "t0.mp3.mp3.zst.part"] {
+            std::fs::write(dir.0.join(stub), b"half").unwrap();
+        }
+        let events = run(&batch(&server, 1), &dir);
+        let (done, failed) = outcomes(&events);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(done.len(), 1);
+        assert!(dir.entries().contains(&"t0.mp3.zst".to_string()));
     }
 
     /// A server that takes the request and then says nothing used to

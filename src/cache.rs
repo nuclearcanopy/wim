@@ -692,6 +692,73 @@ impl Drop for PlaybackFiles {
     }
 }
 
+/// Where `download` writes a transfer before renaming it to `dest`:
+/// `.<file>.<pid>.<n>.part`, so a crashed run's stub never collides with
+/// a fresh attempt and `cleanup_stale_transfer_parts` can tell whose it is.
+pub(crate) fn transfer_part_path(dest: &Path, n: usize) -> PathBuf {
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    dest.with_file_name(format!(".{name}.{}.{n}.part", std::process::id()))
+}
+
+/// The pid embedded by `transfer_part_path`, `None` for any other name.
+fn transfer_part_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix('.')?.strip_suffix(".part")?;
+    let mut fields = rest.rsplitn(3, '.');
+    fields.next()?.parse::<usize>().ok()?;
+    fields.next()?.parse().ok()
+}
+
+/// A part file with no pid (an older wim's fixed `<file>.part`, or a
+/// format migration's) is only swept once nothing can still be writing it.
+const LEGACY_PART_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Removes `.part` stubs in the tracks dir left by a wim that died
+/// mid-transfer. Runs before the budget snapshot, so they stop counting.
+fn cleanup_stale_transfer_parts(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.ends_with(".part") || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let stale = match transfer_part_pid(&name) {
+            Some(pid) => !pid_alive(pid),
+            None => entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|at| at.elapsed().ok())
+                .is_some_and(|age| age > LEGACY_PART_MAX_AGE),
+        };
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // A PID that answers with EPERM still exists; only ESRCH is stale.
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return true;
+        };
+        if pid <= 0 {
+            return true;
+        }
+        // SAFETY: signal 0 only checks that the pid exists; a positive pid.
+        let status = unsafe { libc::kill(pid, 0) };
+        status == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        pid == std::process::id()
+    }
+}
+
 fn cleanup_stale_playback_files() {
     let root = std::env::temp_dir();
     let Ok(entries) = fs::read_dir(root) else {
@@ -706,22 +773,7 @@ fn cleanup_stale_playback_files() {
         else {
             continue;
         };
-        #[cfg(unix)]
-        let alive = {
-            // A PID that answers with EPERM still exists; only ESRCH is stale.
-            let Ok(pid) = libc::pid_t::try_from(pid) else {
-                continue;
-            };
-            if pid <= 0 {
-                continue;
-            }
-            // SAFETY: signal 0 only checks that the pid exists; a positive pid.
-            let status = unsafe { libc::kill(pid, 0) };
-            status == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-        };
-        #[cfg(not(unix))]
-        let alive = pid == std::process::id();
-        if !alive {
+        if !pid_alive(pid) {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
@@ -738,6 +790,9 @@ pub fn spawn_startup(
     std::thread::spawn(move || {
         cleanup_stale_playback_files();
         cleanup_playback_files();
+        if let Ok(dir) = tracks_dir() {
+            cleanup_stale_transfer_parts(&dir);
+        }
         let mut index = CacheIndex::load();
         if eviction_days.is_some_and(|days| index.sweep_stale(days.saturating_mul(24 * 3600)) > 0) {
             let _ = index.save();
@@ -1624,6 +1679,34 @@ impl CacheIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_sweeps_dead_transfers_but_not_live_or_recent_ones() {
+        let dir = std::env::temp_dir().join(format!("wim-part-sweep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("a.mp3.zst");
+        let mine = transfer_part_path(&dest, 7);
+        assert_eq!(
+            transfer_part_pid(&mine.file_name().unwrap().to_string_lossy()),
+            Some(std::process::id())
+        );
+        // pid_t max on Linux is 2^22, so this one cannot be running
+        let dead = dir.join(".a.mp3.zst.999999999.0.part");
+        let legacy = dir.join("b.mp3.zst.part");
+        for path in [&mine, &dead, &legacy, &dest] {
+            fs::write(path, b"x").unwrap();
+        }
+        cleanup_stale_transfer_parts(&dir);
+        assert!(mine.exists(), "this process' transfer is live");
+        assert!(!dead.exists(), "a dead pid's stub goes");
+        assert!(
+            legacy.exists(),
+            "a fresh pid-less stub may still be written"
+        );
+        assert!(dest.exists(), "finished tracks are never touched");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn record_play_increments_and_returns_distinct_days() {
