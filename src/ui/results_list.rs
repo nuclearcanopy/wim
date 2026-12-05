@@ -357,11 +357,11 @@ fn is_starred(item: &SearchItem, favorites: &Favorites, remote_starred: &HashSet
 }
 
 /// Display-only mirror of `CacheIndex::is_pinned`, same shape as
-/// `is_starred` above: only remote songs are ever pinned (they are the
-/// only thing that is downloaded), so every other row is plain.
+/// `is_starred` above: a pinned remote song, or an album the host found
+/// every track of on disk (it adds those ids to the same set).
 fn is_pinned(item: &SearchItem, pinned: &HashSet<String>) -> bool {
     match item {
-        SearchItem::Song { id, .. } => pinned.contains(id),
+        SearchItem::Song { id, .. } | SearchItem::Album { id, .. } => pinned.contains(id),
         _ => false,
     }
 }

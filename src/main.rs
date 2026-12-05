@@ -1281,6 +1281,7 @@ fn main() -> anyhow::Result<()> {
         Some(cfg.cache_eviction_days),
     ));
     let mut cache_ready = false;
+    wim::tracklists::spawn_preload(&cfg.navidrome_servers);
     // the local scan is the biggest single startup cost (a blocking tag
     // read per music file); it streams into the corpus from its own
     // thread while the ui is already up, drained next to `sync_rx` in
@@ -1380,6 +1381,14 @@ fn main() -> anyhow::Result<()> {
     // pins are made (startup cache merge, followed batches), since the
     // widgets hold no cache.
     let mut pinned_ids: HashSet<String> = HashSet::new();
+    // albums whose every track is on disk, marked `↓` like a pinned
+    // song (album and song ids never collide, so they share
+    // `pinned_ids`). Recomputed when a tracklist or a download lands,
+    // at most once a second: the tracklist prefill moves the revision
+    // once per album.
+    let mut complete_albums: HashSet<String> = HashSet::new();
+    let mut complete_albums_seen: Option<u64> = None;
+    let mut complete_albums_at: Option<Instant> = None;
 
     // which (artist, server) pairs the followed-artist downloads have
     // already been resolved for this online period; see
@@ -4142,6 +4151,7 @@ fn main() -> anyhow::Result<()> {
                 } => notifications.update_progress(&id, downloaded, total),
                 DownloadEvent::Done { id, label } => {
                     downloading.remove(&id);
+                    complete_albums_seen = None;
                     notifications.finish_progress(
                         &id,
                         Severity::Info,
@@ -4157,6 +4167,26 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
             }
+        }
+
+        let tracklists_rev = wim::tracklists::global().revision();
+        if cache_ready
+            && complete_albums_seen != Some(tracklists_rev)
+            && complete_albums_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+        {
+            complete_albums_seen = Some(tracklists_rev);
+            complete_albums_at = Some(Instant::now());
+            let fresh = {
+                let index = cache_index
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                wim::tracklists::global().complete_albums(|id| index.cached_path(id).is_some())
+            };
+            for gone in complete_albums.difference(&fresh) {
+                pinned_ids.remove(gone);
+            }
+            pinned_ids.extend(fresh.iter().cloned());
+            complete_albums = fresh;
         }
 
         // the throttled half of scrub mode: arrows only moved the
