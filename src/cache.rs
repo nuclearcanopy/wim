@@ -724,7 +724,9 @@ fn cleanup_stale_transfer_parts(dir: &Path) {
         if !name.ends_with(".part") || !entry.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
-        let stale = match transfer_part_pid(&name) {
+        // without a liveness probe (non-unix) another wim's live transfer
+        // is indistinguishable from a dead one, so only age decides there
+        let stale = match transfer_part_pid(&name).filter(|_| cfg!(unix)) {
             Some(pid) => !pid_alive(pid),
             None => entry
                 .metadata()
@@ -1699,7 +1701,7 @@ mod tests {
         }
         cleanup_stale_transfer_parts(&dir);
         assert!(mine.exists(), "this process' transfer is live");
-        assert!(!dead.exists(), "a dead pid's stub goes");
+        assert_eq!(dead.exists(), !cfg!(unix), "a dead pid's stub goes");
         assert!(
             legacy.exists(),
             "a fresh pid-less stub may still be written"
