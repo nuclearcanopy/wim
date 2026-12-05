@@ -12,6 +12,8 @@ that version, not the minimal one, even if not explicitly asked.
 **requirement:** one keyword should surface matching artists, albums,
 songs, playlists, local tracks, and local video together; never a
 dead end.
+albums always come before songs, so a downloaded discography never
+buries them; see `docs/album-tracklists.md`.
 
 **why typo tolerance isn't optional:** a fuzzy matcher that only does
 subsequence matching (does the query appear as a subsequence of the

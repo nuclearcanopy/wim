@@ -112,7 +112,9 @@ playlist deleted while wim was closed is listed until the first sync
 of the next launch lands, which is one round trip. the file itself is
 rewritten by that same sync, so it never drifts further than that.
 
-songs are deliberately not persisted or reconciled. nothing indexes
+songs are deliberately not persisted or reconciled in the corpus
+(per-album tracklists are, separately, for offline album pages; see
+`album-tracklists.md`). nothing indexes
 them up front (a library's songs can be enormous; see
 `subsonic::search3`), so a catalog fetch is not an authoritative song
 list and pruning against it would throw away every tracklist an opened
