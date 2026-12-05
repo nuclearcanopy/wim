@@ -950,14 +950,14 @@ fn catalogs_dir() -> Result<PathBuf> {
 
 /// Which server a catalog belongs to: normalized base url plus
 /// username, since two accounts on one server see different playlists.
-fn catalog_key(base_url: &str, username: &str) -> String {
+pub(crate) fn catalog_key(base_url: &str, username: &str) -> String {
     format!("{username}@{base_url}")
 }
 
 /// Hex md5, used only to turn a server key into a fixed-length
 /// filesystem-safe name; nothing here depends on it being a secure
 /// digest (the key itself is stored in the file's header).
-fn digest_hex(data: &str) -> String {
+pub(crate) fn digest_hex(data: &str) -> String {
     let mut hasher = Md5::new();
     hasher.update(data.as_bytes());
     format!("{:x}", hasher.finalize())
@@ -1086,7 +1086,7 @@ pub fn sweep_foreign_catalogs(active: &[NavidromeConfig]) -> usize {
 /// The catalog key for a configured server. Goes through
 /// `subsonic::normalize_url` so the key a load computes from config
 /// matches the one a save computed from the live client's base url.
-fn server_key(nav: &NavidromeConfig) -> String {
+pub(crate) fn server_key(nav: &NavidromeConfig) -> String {
     catalog_key(&subsonic::normalize_url(&nav.url), &nav.username)
 }
 
@@ -1170,7 +1170,7 @@ fn load_catalog_in(dir: &Path, key: &str) -> Option<CatalogRows> {
     Some(parse_rows(split.next().unwrap_or("").lines()))
 }
 
-fn sweep_foreign_catalogs_in(dir: &Path, keep: &[String]) -> usize {
+pub(crate) fn sweep_foreign_catalogs_in(dir: &Path, keep: &[String]) -> usize {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
@@ -1191,7 +1191,7 @@ fn sweep_foreign_catalogs_in(dir: &Path, keep: &[String]) -> usize {
 /// 0600 from the moment the file exists, rather than writing it world-
 /// readable and tightening afterwards.
 #[cfg(unix)]
-fn write_owner_only(path: &Path, contents: &str) -> Result<()> {
+pub(crate) fn write_owner_only(path: &Path, contents: &str) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = fs::OpenOptions::new()
@@ -1205,20 +1205,20 @@ fn write_owner_only(path: &Path, contents: &str) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn write_owner_only(path: &Path, contents: &str) -> Result<()> {
+pub(crate) fn write_owner_only(path: &Path, contents: &str) -> Result<()> {
     fs::write(path, contents)?;
     Ok(())
 }
 
 #[cfg(unix)]
-fn restrict_dir_to_owner(dir: &Path) -> Result<()> {
+pub(crate) fn restrict_dir_to_owner(dir: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn restrict_dir_to_owner(_dir: &Path) -> Result<()> {
+pub(crate) fn restrict_dir_to_owner(_dir: &Path) -> Result<()> {
     Ok(())
 }
 

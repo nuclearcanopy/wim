@@ -59,6 +59,7 @@ pub mod theme;
 pub mod torbox;
 pub mod torbox_workspace;
 pub mod trace;
+pub mod tracklists;
 pub mod transport;
 pub mod ui;
 pub mod undo;
